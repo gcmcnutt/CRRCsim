@@ -31,6 +31,7 @@
 #include <math.h>
 #include <algorithm>        // 037 std::min for the in-FDM actuator lag blend
 #include "../../global.h"   // 034 US4 — Global::craft* per-scenario carriers
+#include "autoc/control/inav_fw_rate.h"  // 045 F-08 — stepFirstOrderLag
 #include "autoc/eval/craft_variation.h"  // 044 FR-006 — craftRollCoefficients (Cl_p / Cl_da)
 #include <iostream>
 
@@ -164,7 +165,7 @@ void CRRC_AirplaneSim_Larcsim::initAirplaneState(double dRelVel,
   servoLatchedElevator = static_cast<SCALAR>(0.0);
   servoPwmTimerSec     = static_cast<SCALAR>(0.020)
       - static_cast<SCALAR>(Global::servoPwmPhase);
-  thrustStateScale     = static_cast<SCALAR>(1.0);
+  thrustThrottleState  = static_cast<SCALAR>(0.0);
 
   Phi       = dPhi;         // bank/roll angle  [rad]
   Theta     = dTheta;       // pitch attitude angle [rad]
@@ -196,8 +197,10 @@ void CRRC_AirplaneSim_Larcsim::initAirplaneState(double dRelVel,
   
   v_R_omega_body    = CRRCMath::Vector3(R_X, R_Y, R_Z); // body rate   [rad/s]  
   v_V_dot_local     = CRRCMath::Vector3::Zero(); // local acceleration   [ft/s^2]
-  
-  CD_stall        = 0.05;   // drag coeff. during stalling    []
+
+  // 045 F-11: CD_stall is loaded from model XML (LoadFromXML, default 0.05 in
+  // constructor); do NOT overwrite it with 0.05 on scenario reset so
+  // hb1_streamer.xml's CD_stall="0.10" survives resets.
 
   ls_step_init();
   
@@ -283,10 +286,6 @@ void CRRC_AirplaneSim_Larcsim::update(TSimInputs* inputs,
     dbg_R_omega_gust_body = v_R_omega_gust_body;
 
     ls_aux(v_V_local_airmass, v_V_gust_body);
-
-    // 044 FR-008 -- the FC samples (and filters) its IMU at its own rate; the
-    // 5 ms sub-step is the sim's nearest. Sample the state this sub-step produced.
-    autoc_sensor_substep(dt);
 
     env->ControllerCallback(dt, this, inputs, &myInputs);
 
@@ -395,6 +394,11 @@ void CRRC_AirplaneSim_Larcsim::update(TSimInputs* inputs,
 
     // Sum forces and moments at reference point (center of gravity)
     ls_accel(v_F_aero + v_F_engine + v_F_gear, v_M_aero + v_M_engine + v_M_gear);
+
+    // 044 FR-008 + 045 F-13c -- sample and filter the FC IMU AFTER ls_accel()
+    // so v_V_dot_local (a_world) and q/omega share the exact same substep
+    // timestamp (previously ran before ls_accel(), leaving a_world 5 ms stale).
+    autoc_sensor_substep(dt);
   }
 }
 
@@ -406,6 +410,7 @@ CRRC_AirplaneSim_Larcsim::CRRC_AirplaneSim_Larcsim(const char* filename, FDMEnvi
   SimpleXMLTransfer* fileinmemory = new SimpleXMLTransfer(filename);
   
   power = 0;
+  CD_stall = 0.05;
   LoadFromXML(fileinmemory, cfg->getInt("airplane.verbosity", 5));
   
   delete fileinmemory;
@@ -415,6 +420,7 @@ CRRC_AirplaneSim_Larcsim::CRRC_AirplaneSim_Larcsim(const char* filename, FDMEnvi
 CRRC_AirplaneSim_Larcsim::CRRC_AirplaneSim_Larcsim(SimpleXMLTransfer* xml, FDMEnviroment* myEnv, SimpleXMLTransfer* cfg) : EOM01("fdm_larcsim.dat", myEnv)
 {
   power = 0;
+  CD_stall = 0.05;
   LoadFromXML(xml, cfg->getInt("airplane.verbosity", 5));
 }
 
@@ -483,7 +489,7 @@ void CRRC_AirplaneSim_Larcsim::LoadFromXML(SimpleXMLTransfer* xml, int nVerbosit
   i = aero->getChild("drag");
   CD_prof  = i->getDouble("CD_prof");
   Uexp_CD  = i->getDouble("Uexp_CD");
-  CD_stall = i->getDouble("CD_stall");
+  CD_stall = i->getDouble("CD_stall", 0.05);
   CD_CLsq  = i->getDouble("CD_CLsq");
   CD_AIsq  = i->getDouble("CD_AIsq");
   CD_ELsq  = i->getDouble("CD_ELsq");
@@ -529,9 +535,9 @@ void CRRC_AirplaneSim_Larcsim::LoadFromXML(SimpleXMLTransfer* xml, int nVerbosit
   // the persistent actuator-filter state at LOAD so any pre-scenario trim call
   // (trimAirplaneState -> engine(0,...)) sees defined state; it is RE-reset to
   // these same values at every initAirplaneState (scenario reset).
-  servoStateAileron  = static_cast<SCALAR>(0.0);
-  servoStateElevator = static_cast<SCALAR>(0.0);
-  thrustStateScale   = static_cast<SCALAR>(1.0);
+  servoStateAileron   = static_cast<SCALAR>(0.0);
+  servoStateElevator  = static_cast<SCALAR>(0.0);
+  thrustThrottleState = static_cast<SCALAR>(0.0);
 
   flap_drag      = aero->getDouble("flap.drag", 0);
   flap_lift      = aero->getDouble("flap.lift", 0);
@@ -715,36 +721,28 @@ void CRRC_AirplaneSim_Larcsim::engine( SCALAR dt, TSimInputs* inputs, CRRCMath::
 {
   v_F = CRRCMath::Vector3::Zero();
   v_M = CRRCMath::Vector3::Zero();
-  
-  inputs->pitch = 1;
-  power->step(dt, inputs, v_V_wind_body*FT_TO_M, &v_F, &v_M);
 
-  // 037 actuator dynamics (operator decision: in-FDM, substep dt). First-order
-  // lag on the APPLIED thrust scale toward the commanded craftThrustScale.
-  // Models motor/ESC spool-up: the commanded thrust scale (craftThrustScale)
-  // is the steady-state target; thrustStateScale relaxes toward it at
-  // dt/thrustTau each substep. dt is the LaRCSim per-substep step (passed in
-  // by update()). Pure deterministic arithmetic on dt; with the nominal
-  // thrustTau (0.150 s) this is a non-zero lag, the intended physics change.
-  // State persists across substeps; reset to 1.0 at initAirplaneState.
-  {
-    const SCALAR commandedScale = static_cast<SCALAR>(Global::craftThrustScale);
-    const SCALAR thrustTau = static_cast<SCALAR>(Global::thrustTau);
-    const SCALAR lagBlend = (thrustTau > static_cast<SCALAR>(0.0))
-        ? std::min(static_cast<SCALAR>(1.0), dt / thrustTau)
-        : static_cast<SCALAR>(1.0);
-    thrustStateScale += (commandedScale - thrustStateScale) * lagBlend;
-  }
+  // 045 F-08: apply first-order throttle/thrust spool lag (tau = Global::thrustTau)
+  // to the commanded throttle BEFORE power->step(), so craftThrustTau genuinely
+  // lags throttle transients even when craftThrustScale == 1.0 (previously
+  // thrustStateScale only relaxed toward constant craftThrustScale, a no-op
+  // at nominal 1.0). Operate on a local copy so caller's inputs stay unmutated.
+  TSimInputs engineInputs;
+  engineInputs.CopyFrom(inputs);
+  engineInputs.pitch = 1;
+  thrustThrottleState = static_cast<SCALAR>(autoc::control::stepFirstOrderLag(
+      static_cast<double>(thrustThrottleState),
+      static_cast<double>(inputs->throttle),
+      static_cast<double>(dt),
+      Global::thrustTau));
+  engineInputs.throttle = static_cast<float>(thrustThrottleState);
+  power->step(dt, &engineInputs, v_V_wind_body*FT_TO_M, &v_F, &v_M);
 
-  // 034 US4 -- scale propeller thrust by per-scenario craft factor (default
-  // 1.0 = no-op), now routed through the 037 lagged thrust state so the
-  // applied scale spools toward the commanded craftThrustScale instead of
-  // stepping instantly. Counter-torque scales together with thrust since it
-  // physically tracks shaft power, which tracks force at constant prop
-  // geometry. Carrier (Global::craftThrustScale) is set per-scenario by
-  // inputdev_autoc after autoc-side applyVariationScale ramping.
-  v_F *= thrustStateScale;
-  v_M *= thrustStateScale;
+  // 034 US4 -- scale propeller thrust and shaft counter-torque by the
+  // per-scenario craftThrustScale factor (1.0 = nominal).
+  const SCALAR thrustScale = static_cast<SCALAR>(Global::craftThrustScale);
+  v_F *= thrustScale;
+  v_M *= thrustScale;
 
   // Convert SI to that other buggy system.
   v_F *= N_TO_LBF;
@@ -1043,8 +1041,8 @@ void CRRC_AirplaneSim_Larcsim::aero(TSimInputs* inputs,
         wind.data(), localAirmass.data(), gustData,
         getDensity(), getGravity(),
         getLatGeocentric(), getLonGeocentric(), getRadiusToVehicle(),
-        static_cast<double>(inputs->pitch),
-        static_cast<double>(inputs->elevator),  // pitchCommand -> elevator for now
+        static_cast<double>(inputs->elevator),  // 045 F-16: pitchCommand (was inputs->pitch)
+        static_cast<double>(inputs->aileron),   // 045 F-16: rollCommand (was inputs->elevator)
         static_cast<double>(inputs->throttle),
         elevator, aileron, rudder,
         static_cast<double>(inputs->throttle),

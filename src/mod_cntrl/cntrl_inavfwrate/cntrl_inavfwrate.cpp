@@ -5,6 +5,7 @@
  * include/autoc/control/inav_fw_rate.h and contracts/inav-fw-rate-loop.md.
  */
 #include "cntrl_inavfwrate.h"
+#include "../../global.h"  // 045 F-03: FC IMU misalignment + gyro scale globals
 
 #include <algorithm>  // std::clamp
 #include <cmath>      // M_PI
@@ -61,7 +62,22 @@ void Cntrl_InavFwRate::Calc(double      dt,
                             TSimInputs* pInputsToFDM)
 {
   const double RAD2DEG = 180.0 / M_PI;
-  CRRCMath::Vector3 omega = fdm->getPQR();   // body rates (p, q, r), rad/s
+  CRRCMath::Vector3 omega = fdm->getPQR();   // true body rates (p, q, r), rad/s
+
+  // 045 F-03: apply the same FC IMU board misalignment and per-axis gyro scale
+  // that inputdev_autoc::rawImuSample() applies to NN observations (one
+  // physical IMU feeds both INAV's rate loop and MSP telemetry). The 25 Hz
+  // gyro PT1 runs ONCE inside inavFwRateStep() (045 F-10).
+  autoc::control::ImuImperfections imu;
+  imu.misalignRollDeg  = Global::craftImuMisalignRoll;
+  imu.misalignPitchDeg = Global::craftImuMisalignPitch;
+  imu.misalignYawDeg   = Global::craftImuMisalignYaw;
+  imu.gyroScaleX       = Global::craftGyroScaleX;
+  imu.gyroScaleY       = Global::craftGyroScaleY;
+  imu.gyroScaleZ       = Global::craftGyroScaleZ;
+  double gyroP = 0.0, gyroQ = 0.0, gyroR = 0.0;
+  autoc::control::applyImuGyroImperfections(
+      imu, omega(0), omega(1), omega(2), gyroP, gyroQ, gyroR);
 
   // Recover the NN command ∈ [-1,+1] from the crrcsim stick convention that
   // inputdev_autoc::getInputData writes into pInputsFromUser:
@@ -74,18 +90,24 @@ void Cntrl_InavFwRate::Calc(double      dt,
   const double pitchCmd = -2.0 * static_cast<double>(pInputsFromUser->elevator) * cmdScalePitch_;
 
   const double outRoll  = autoc::control::inavFwRateStep(
-      gainsRoll_,  stateRoll_,  dt, rollCmd,  omega(0) * RAD2DEG);
+      gainsRoll_,  stateRoll_,  dt, rollCmd,  gyroP * RAD2DEG);
   const double outPitch = autoc::control::inavFwRateStep(
-      gainsPitch_, statePitch_, dt, pitchCmd, omega(1) * RAD2DEG);
+      gainsPitch_, statePitch_, dt, pitchCmd, gyroQ * RAD2DEG);
 
   // axisPID (±pidSumLimit) → surface (±0.5), mirroring the MANUAL sign
   // convention (aileron +, elevator −) so a given command produces the same
   // surface polarity in both modes. ⭐ This is where the chase becomes
   // RATE-driven rather than surface-driven (contracts/action-space.md).
-  pInputsToFDM->aileron  = static_cast<float>(std::clamp(
-      outRoll  / gainsRoll_.pidSumLimit  * 0.5, -0.5, 0.5));
-  pInputsToFDM->elevator = static_cast<float>(std::clamp(
-      -outPitch / gainsPitch_.pidSumLimit * 0.5, -0.5, 0.5));
+  //
+  // 045 F-09: model elevon smix ±100 saturation (xiao/inav-hb1.cfg smix 0..3):
+  // left = clamp(elev + ail, -0.5, 0.5), right = clamp(elev - ail, -0.5, 0.5),
+  // recovering effective elev = 0.5*(left+right), ail = 0.5*(left-right).
+  const double rawAil  =  outRoll  / gainsRoll_.pidSumLimit  * 0.5;
+  const double rawElev = -outPitch / gainsPitch_.pidSumLimit * 0.5;
+  double effElev = 0.0, effAil = 0.0;
+  autoc::control::mixElevonSurfaces(rawElev, rawAil, effElev, effAil, 0.5);
+  pInputsToFDM->aileron  = static_cast<float>(effAil);
+  pInputsToFDM->elevator = static_cast<float>(effElev);
 
   // throttle is a DIRECT command, not a rate (FR-017): leave the value
   // ControllerCallback already CopyFrom'd. Yaw reaches no surface (FR-018).

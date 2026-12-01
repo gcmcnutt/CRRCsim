@@ -26,9 +26,12 @@
 #include "../../SimStateHandler.h"
 #include "../../mod_fdm/fdm.h"
 #include "../../mod_fdm/eom01/eom01.h"
+#include "../../mod_cntrl/cntrl_inavfwrate/cntrl_inavfwrate.h" // 045 #9 — active ACRO effective max rates
 #include "../../mod_misc/crrc_rand.h"
+#include "../../mod_misc/ls_constants.h"     // 045 F-16 — SLUG_TO_KG, LBF_TO_N, SCF_TO_KCM
 #include "../../mod_windfield/windfield.h"
 #include "inputdev_autoc.h"
+#include "autoc/control/inav_fw_rate.h"      // 045 F-03/F-08 — IMU imperfections, INAV throttle curve
 #include "autoc/eval/scenario_meta_apply.h"  // 030 V1.5 — applyVariationScale
 #include "autoc/eval/wind_variation.h"       // 043 t4 — per-scenario wind envelope
 #include "autoc/eval/specific_force.h"
@@ -87,8 +90,52 @@ ScenarioMetadata makePerEvalMeta(const WorkerInit& init,
   meta.scenarioSequence = evalData.scenarioSequence;
   meta.bakeoffSequence = 0;
   meta.enableDeterministicLogging = evalData.isEliteReeval;
-  autoc::eval::applyVariationScale(meta, evalData.variationScale);
+  autoc::eval::applyVariationScale(meta, evalData.variationScale, init.flightArena);
   return meta;
+}
+
+// 045 F-03: snapshot the 12 per-scenario FC IMU imperfection globals into the
+// shared control-side struct so rawImuSample(), board-alignment attitude bias,
+// and Cntrl_InavFwRate all see the exact same physical IMU model.
+autoc::control::ImuImperfections globalImuImperfections() {
+  autoc::control::ImuImperfections imp;
+  imp.misalignRollDeg  = Global::craftImuMisalignRoll;
+  imp.misalignPitchDeg = Global::craftImuMisalignPitch;
+  imp.misalignYawDeg   = Global::craftImuMisalignYaw;
+  imp.gyroScaleX       = Global::craftGyroScaleX;
+  imp.gyroScaleY       = Global::craftGyroScaleY;
+  imp.gyroScaleZ       = Global::craftGyroScaleZ;
+  imp.accelScaleX      = Global::craftAccelScaleX;
+  imp.accelScaleY      = Global::craftAccelScaleY;
+  imp.accelScaleZ      = Global::craftAccelScaleZ;
+  imp.accelBiasX       = Global::craftAccelBiasX;
+  imp.accelBiasY       = Global::craftAccelBiasY;
+  imp.accelBiasZ       = Global::craftAccelBiasZ;
+  return imp;
+}
+
+// Apply FC board-alignment misalignment to the observed attitude quaternion:
+// q_{ned <- imu} = q_{ned <- body} * q_{body <- imu}. Zero misalignment is a
+// bit-exact identity pass-through.
+gp_quat applyBoardAlignToQuat(const gp_quat& qTrue) {
+  if (Global::craftImuMisalignRoll == 0.0 &&
+      Global::craftImuMisalignPitch == 0.0 &&
+      Global::craftImuMisalignYaw == 0.0) {
+    return qTrue;
+  }
+  double qw, qx, qy, qz;
+  autoc::control::imuMisalignQuatWxyz(
+      Global::craftImuMisalignRoll,
+      Global::craftImuMisalignPitch,
+      Global::craftImuMisalignYaw,
+      qw, qx, qy, qz);
+  const gp_quat qBodyFromImu(static_cast<gp_scalar>(qw),
+                             static_cast<gp_scalar>(qx),
+                             static_cast<gp_scalar>(qy),
+                             static_cast<gp_scalar>(qz));
+  gp_quat qObs = qTrue * qBodyFromImu;
+  qObs.normalize();
+  return qObs;
 }
 
 } // namespace
@@ -560,20 +607,13 @@ void T_TX_InterfaceAUTOC::getInputData(TSimInputs *inputs)
       Global::entrySpeedFactor = activeScenario.entrySpeedFactor;
       Global::windDirectionOffset = activeScenario.windDirectionOffset;
 
-      // 030 V1.5 (2026-05-09 chase-init-geometry fix) — tracker mode places
-      // chase 1.5 × trail_distance NORTH of source[0]=origin so chase starts
-      // 0.5 × trail_distance BEHIND trail-rabbit on the safe-cone side.
-      //
-      // Sign convention NOTE: crrcsim/src/crrc_main.cpp:258 does
-      // `posX += -Global::entryNorthOffset` — so positive entryNorthOffset
-      // moves chase SOUTH (-X), not north as the header comment claims.
-      // To bias chase NORTH (+X), we pass a NEGATIVE value into the global.
-      // The same sign-flip applies to per-scenario entryNorthOffset variations
-      // (when re-enabled via EntryPositionRadiusSigma > 0); the autoc-side
-      // variation pipeline preserves the convention upstream so we just
-      // pass through scenario value + our north-bias under the same sign.
+      // 030 V1.5 + 045 F-05 — tracker mode places chase 1.5 × trail_distance
+      // NORTH (+X) of source[0]=origin so chase starts 0.5 × trail_distance
+      // BEHIND trail-rabbit on the safe-cone side. crrc_main.cpp now applies
+      // NED offsets directly (+entryNorthOffset -> +posX, +entryAltOffset ->
+      // -Altitude), so no compensating sign negation is needed here.
       const gp_scalar trackerInitBiasNorth_m = (init_.mode == Mode::TRACKER)
-          ? -static_cast<gp_scalar>(1.5) * init_.trailDistance
+          ? static_cast<gp_scalar>(1.5) * init_.trailDistance
           : static_cast<gp_scalar>(0.0);
 
       // Entry position offsets (see specs/005-entry-fitness-ramp)
@@ -636,8 +676,8 @@ void T_TX_InterfaceAUTOC::getInputData(TSimInputs *inputs)
                 << "° speed=" << Global::entrySpeedFactor
                 << "x wind=" << (Global::windDirectionOffset * 180.0/M_PI) << "°"
                 << " posN=" << Global::entryNorthOffset
-                << "m posE=" << Global::entryEastOffset
-                << "m alt=" << Global::entryAltOffset << "m" << std::endl;
+                << "ft posE=" << Global::entryEastOffset
+                << "ft alt=" << Global::entryAltOffset << "ft" << std::endl;
 #endif
 
       // 033 cleanup — derive wind-class seed for CRRC_Random from
@@ -789,8 +829,13 @@ void T_TX_InterfaceAUTOC::getInputData(TSimInputs *inputs)
 
       // Virtual initial position = entry-variation deviation from canonical start.
       // Without variations: (0,0,0). With variations: (entryNorth, entryEast, entryAlt).
+      // 045 F-03: in M1, the policy observes the FC board-aligned quaternion
+      // q_sensed = q_true * q_{body<-imu} (consistent with rotated gyro/accel);
+      // tracker mode keeps q_true so camera_variation owns mount error cleanly.
+      const gp_quat observedInitialQuat =
+          trackerModeActive ? initialQuat : applyBoardAlignToQuat(initialQuat);
       gp_vec3 virtualInitialPos = initialPos - pathOriginOffset;
-      AircraftState initialState{0, initialSpeed, initialVel, initialQuat, virtualInitialPos,
+      AircraftState initialState{0, initialSpeed, initialVel, observedInitialQuat, virtualInitialPos,
                                  static_cast<gp_scalar>(0.0f), static_cast<gp_scalar>(0.0f), static_cast<gp_scalar>(0.0f), 0};
       initialState.setRabbitPosition(path[0].start);
       initialState.setRabbitSpeed(crrcsimRabbitSpeed);
@@ -868,12 +913,12 @@ void T_TX_InterfaceAUTOC::getInputData(TSimInputs *inputs)
         sample.elevatorSim = static_cast<gp_scalar>(0.0f);
         sample.aileronSim = static_cast<gp_scalar>(0.0f);
         sample.throttleSim = static_cast<gp_scalar>(0.0f);
-        sample.massKg = static_cast<gp_scalar>(eom01 ? eom01->getMass() : 0.0f);
-        sample.density = static_cast<gp_scalar>(eom01 ? eom01->getDensity() : 0.0f);
-        sample.gravity = static_cast<gp_scalar>(eom01 ? eom01->getGravity() : 0.0f);
+        sample.massKg = static_cast<gp_scalar>(eom01 ? eom01->getMass() * SLUG_TO_KG : 0.0f);
+        sample.density = static_cast<gp_scalar>(eom01 ? eom01->getDensity() * SCF_TO_KCM : 0.0f);
+        sample.gravity = static_cast<gp_scalar>(eom01 ? eom01->getGravity() * FEET_TO_METERS : 0.0f);
         sample.alpha = static_cast<gp_scalar>(eom01 ? eom01->getAlpha() : 0.0f);
         sample.beta = static_cast<gp_scalar>(eom01 ? eom01->getBeta() : 0.0f);
-        sample.vRelWind = static_cast<gp_scalar>(eom01 ? eom01->getVRelWind() : 0.0f);
+        sample.vRelWind = static_cast<gp_scalar>(eom01 ? eom01->getVRelWind() * FEET_TO_METERS : 0.0f);
         if (eom01) {
           CRRCMath::Vector3 vLocal = eom01->getVLocal();
           sample.vLocal = gp_vec3{
@@ -909,7 +954,7 @@ void T_TX_InterfaceAUTOC::getInputData(TSimInputs *inputs)
         }
         sample.latDotPast = static_cast<gp_scalar>(eom01 ? eom01->getLatDotPast() : 0.0f);
         sample.lonDotPast = static_cast<gp_scalar>(eom01 ? eom01->getLonDotPast() : 0.0f);
-        sample.radiusDotPast = static_cast<gp_scalar>(eom01 ? eom01->getRadiusDotPast() : 0.0f);
+        sample.radiusDotPast = static_cast<gp_scalar>(eom01 ? eom01->getRadiusDotPast() * FEET_TO_METERS : 0.0f);
         sample.rngState16 = CRRC_Random::getState16();
         sample.rngState32 = CRRC_Random::getState32();
         debugSamplesCurrentPath.push_back(sample);
@@ -918,8 +963,8 @@ void T_TX_InterfaceAUTOC::getInputData(TSimInputs *inputs)
       // Increment evaluation counter BEFORE any logging (needed for warmup check)
       evalCounter++;
 
-      // reset commands to default
-      inputs->pitch = pitchCommand = 0;
+      // reset commands to default (045 F-17: inputs->elevator, not prop inputs->pitch)
+      inputs->elevator = pitchCommand = 0;
       inputs->aileron = rollCommand = 0;
       inputs->throttle = throttleCommand = 0;
       return;
@@ -991,7 +1036,8 @@ void T_TX_InterfaceAUTOC::getInputData(TSimInputs *inputs)
     aircraftState.setThisPathIndex(pathIndex);
     aircraftState.setRelVel(v);
     aircraftState.setVelocity(velocity_vector);
-    aircraftState.setOrientation(q);
+    aircraftState.setOrientation(
+        trackerActiveTick ? q : applyBoardAlignToQuat(q));
     aircraftState.setPosition(p - pathOriginOffset);  // store virtual position
     // NN controller reads previous commands as feedback inputs — preserve them.
     aircraftState.setSimTimeMsec(simTimeMsec);
@@ -1490,12 +1536,12 @@ void T_TX_InterfaceAUTOC::getInputData(TSimInputs *inputs)
             static_cast<gp_scalar>(windBodyFdm(0) * FEET_TO_METERS),
             static_cast<gp_scalar>(windBodyFdm(1) * FEET_TO_METERS),
             static_cast<gp_scalar>(windBodyFdm(2) * FEET_TO_METERS)};
-        sample.massKg = static_cast<gp_scalar>(eom01->getMass());
-        sample.density = static_cast<gp_scalar>(eom01->getDensity());
-        sample.gravity = static_cast<gp_scalar>(eom01->getGravity());
+        sample.massKg = static_cast<gp_scalar>(eom01->getMass() * SLUG_TO_KG);
+        sample.density = static_cast<gp_scalar>(eom01->getDensity() * SCF_TO_KCM);
+        sample.gravity = static_cast<gp_scalar>(eom01->getGravity() * FEET_TO_METERS);
         sample.alpha = static_cast<gp_scalar>(eom01->getAlpha());
         sample.beta = static_cast<gp_scalar>(eom01->getBeta());
-        sample.vRelWind = static_cast<gp_scalar>(eom01->getVRelWind());
+        sample.vRelWind = static_cast<gp_scalar>(eom01->getVRelWind() * FEET_TO_METERS);
         CRRCMath::Vector3 vLocal = eom01->getVLocal();
         sample.vLocal = gp_vec3{
             static_cast<gp_scalar>(vLocal(0) * FEET_TO_METERS),
@@ -1531,17 +1577,18 @@ void T_TX_InterfaceAUTOC::getInputData(TSimInputs *inputs)
             static_cast<gp_scalar>(gustBody(2) * FEET_TO_METERS)};
         CRRCMath::Vector3 forceBody = eom01->getLastForceBody();
         sample.forceBody = gp_vec3{
-            static_cast<gp_scalar>(forceBody(0) * FEET_TO_METERS),
-            static_cast<gp_scalar>(forceBody(1) * FEET_TO_METERS),
-            static_cast<gp_scalar>(forceBody(2) * FEET_TO_METERS)};
+            static_cast<gp_scalar>(forceBody(0) * LBF_TO_N),
+            static_cast<gp_scalar>(forceBody(1) * LBF_TO_N),
+            static_cast<gp_scalar>(forceBody(2) * LBF_TO_N)};
         CRRCMath::Vector3 momentBody = eom01->getLastMomentBody();
+        constexpr double LBFFT_TO_NM = LBF_TO_N * FEET_TO_METERS;
         sample.momentBody = gp_vec3{
-            static_cast<gp_scalar>(momentBody(0)),
-            static_cast<gp_scalar>(momentBody(1)),
-            static_cast<gp_scalar>(momentBody(2))};
+            static_cast<gp_scalar>(momentBody(0) * LBFFT_TO_NM),
+            static_cast<gp_scalar>(momentBody(1) * LBFFT_TO_NM),
+            static_cast<gp_scalar>(momentBody(2) * LBFFT_TO_NM)};
         sample.latDotPast = static_cast<gp_scalar>(eom01->getLatDotPast());
         sample.lonDotPast = static_cast<gp_scalar>(eom01->getLonDotPast());
-        sample.radiusDotPast = static_cast<gp_scalar>(eom01->getRadiusDotPast());
+        sample.radiusDotPast = static_cast<gp_scalar>(eom01->getRadiusDotPast() * FEET_TO_METERS);
       } else {
         sample.acceleration = gp_vec3::Zero();
         sample.accelPast = gp_vec3::Zero();
@@ -1583,7 +1630,7 @@ void T_TX_InterfaceAUTOC::getInputData(TSimInputs *inputs)
       // command-honest (NN output), unchanged from pre-037.
       sample.elevatorSim = static_cast<gp_scalar>(-pitchCommand / 2.0);
       sample.aileronSim = static_cast<gp_scalar>(rollCommand / 2.0);
-      sample.throttleSim = static_cast<gp_scalar>(throttleCommand / 2.0 + 0.5);
+      sample.throttleSim = static_cast<gp_scalar>(autoc::control::inavThrottleCurve(throttleCommand));
       sample.rngState16 = CRRC_Random::getState16();
       sample.rngState32 = CRRC_Random::getState32();
       debugSamplesCurrentPath.push_back(sample);
@@ -1632,19 +1679,25 @@ void T_TX_InterfaceAUTOC::getInputData(TSimInputs *inputs)
   // (037: pending-command apply moved to the TOP of this function — see the
   // framesPerEval=1 staging-overwrite fix comment there.)
 
-  // NN outputs are direct surface commands (unity pass-through). 026's
-  // external ACRO PID experiment went NO-GO — see
-  // specs/026-nn-temporal-state/findings.md. Only thing kept is
-  // observational diagnostic capture: rateCmd expresses what the NN
-  // output would mean as a body rate if a PID were active, rateAch is
-  // the actual body rate, FF term mirrors the unity command. P/I/integ
-  // all zero.
+  // Observational diagnostic capture for ACRO rate commands (045 F-16 / #9:
+  // rates sourced directly from the active Cntrl_InavFwRate controller so
+  // diagnostic logs can never silently drift from hb1_streamer.xml).
   {
-    EOM01* eom01_acro = dynamic_cast<EOM01*>(Global::aircraft->getFDM());
+    FDMBase* fdm = Global::aircraft ? Global::aircraft->getFDM() : nullptr;
+    EOM01* eom01_acro = dynamic_cast<EOM01*>(fdm);
     if (eom01_acro && !aircraftStates.empty()) {
+      const Cntrl_InavFwRate* rateCtrl = nullptr;
+      if (const auto* ctrls = fdm->getControllers()) {
+        for (const Controller* c : *ctrls) {
+          if (const auto* r = dynamic_cast<const Cntrl_InavFwRate*>(c)) {
+            rateCtrl = r;
+            break;
+          }
+        }
+      }
       CRRCMath::Vector3 omega = eom01_acro->getOmegaBody();
-      const double maxRollRadS  = ACRO_MAX_RATE_ROLL  * M_PI / 180.0;
-      const double maxPitchRadS = ACRO_MAX_RATE_PITCH * M_PI / 180.0;
+      const double maxRollRadS  = rateCtrl ? (rateCtrl->effectiveMaxRollRateDps()  * M_PI / 180.0) : 0.0;
+      const double maxPitchRadS = rateCtrl ? (rateCtrl->effectiveMaxPitchRateDps() * M_PI / 180.0) : 0.0;
       PidInternals pid;
       pid.rateCmdP = static_cast<float>(rollCommand  * maxRollRadS);
       pid.rateCmdQ = static_cast<float>(pitchCommand * maxPitchRadS);
@@ -1661,7 +1714,8 @@ void T_TX_InterfaceAUTOC::getInputData(TSimInputs *inputs)
   // convert cached values to crrcsim scales and return every frame
   inputs->elevator = -pitchCommand / 2.0;         // invert from -1:1 to -0.5:0.5 (crrcsim convention)
   inputs->aileron = rollCommand / 2.0;            // from -1:1 to -0.5:0.5
-  inputs->throttle = throttleCommand / 2.0 + 0.5; // from -1:1 to 0:1
+  // 045 F-08: INAV throttle curve (min_check=1100 / motorstop_on_low=ON / idle=5%)
+  inputs->throttle = static_cast<float>(autoc::control::inavThrottleCurve(throttleCommand));
 
 #ifdef DETAILED_LOGGING
   {
@@ -1687,7 +1741,7 @@ void T_TX_InterfaceAUTOC::applyPendingSubstep(double subStepTimeMsec, TSimInputs
   if (inputs) {
     inputs->elevator = -pitchCommand / 2.0;
     inputs->aileron  = rollCommand / 2.0;
-    inputs->throttle = throttleCommand / 2.0 + 0.5;
+    inputs->throttle = static_cast<float>(autoc::control::inavThrottleCurve(throttleCommand));
   }
 }
 
@@ -1696,24 +1750,41 @@ extern "C" void autoc_apply_pending_substep(double subStepTimeMsec, TSimInputs *
   if (gAutocInterface) gAutocInterface->applyPendingSubstep(subStepTimeMsec, inputs);
 }
 
-// 044 FR-008 -- the raw IMU the FC would sample: FDM body rates and body specific
-// force (unit-free g: FDM accel / FDM gravity, both ft/s^2 -- see the gather).
+// 044 FR-008 + 045 F-03 -- the raw IMU the FC would sample: FDM body rates and
+// body specific force (unit-free g: FDM accel / FDM gravity, both ft/s^2),
+// transformed by the per-scenario FC IMU imperfections (board misalignment,
+// per-axis gyro/accel scale, accel bias) BEFORE the 25 Hz / 15 Hz FC filters.
 bool T_TX_InterfaceAUTOC::rawImuSample(gp_vec3& gyroRadS, gp_vec3& specificForceG) const
 {
   EOM01* eom01 = dynamic_cast<EOM01*>(Global::aircraft->getFDM());
   if (!eom01) return false;
   const CRRCMath::Vector3 omega = eom01->getOmegaBody();
-  gyroRadS = gp_vec3(static_cast<gp_scalar>(omega(0)),
-                     static_cast<gp_scalar>(omega(1)),
-                     static_cast<gp_scalar>(omega(2)));
   gp_quat q(eom01->getQuatW(), eom01->getQuatX(), eom01->getQuatY(), eom01->getQuatZ());
   q.normalize();
   const CRRCMath::Vector3 aLocal = eom01->getAccel();
   const gp_vec3 accWorld(static_cast<gp_scalar>(aLocal(0)),
                          static_cast<gp_scalar>(aLocal(1)),
                          static_cast<gp_scalar>(aLocal(2)));
-  specificForceG = autoc::eval::bodySpecificForce(
+  const gp_vec3 sfTrue = autoc::eval::bodySpecificForce(
       accWorld, q, static_cast<gp_scalar>(eom01->getGravity())).g_units;
+
+  const autoc::control::ImuImperfections imp = globalImuImperfections();
+  double gx = 0.0, gy = 0.0, gz = 0.0;
+  autoc::control::applyImuGyroImperfections(
+      imp, omega(0), omega(1), omega(2), gx, gy, gz);
+  double ax = 0.0, ay = 0.0, az = 0.0;
+  autoc::control::applyImuAccelImperfections(
+      imp,
+      static_cast<double>(sfTrue.x()),
+      static_cast<double>(sfTrue.y()),
+      static_cast<double>(sfTrue.z()),
+      ax, ay, az);
+  gyroRadS = gp_vec3(static_cast<gp_scalar>(gx),
+                     static_cast<gp_scalar>(gy),
+                     static_cast<gp_scalar>(gz));
+  specificForceG = gp_vec3(static_cast<gp_scalar>(ax),
+                           static_cast<gp_scalar>(ay),
+                           static_cast<gp_scalar>(az));
   return true;
 }
 

@@ -95,10 +95,11 @@ class Global
     static int    thermalCountMaxTarget; ///< 0 = keep XML count_max; else ramp XML->target
     static double thermalCountRamp;      ///< variationScale used for the count ramp [0..1]
 
-    // Entry position offsets (see specs/005-entry-fitness-ramp)
-    static double entryNorthOffset;      ///< meters, NED North position offset
-    static double entryEastOffset;       ///< meters, NED East position offset
-    static double entryAltOffset;        ///< meters, NED Down altitude offset
+    // Entry position offsets (see specs/005-entry-fitness-ramp, 045 F-05).
+    // Converted from ScenarioMetadata NED meters to CRRCSim NED feet by inputdev_autoc.
+    static double entryNorthOffset;      ///< feet, NED North position offset (+North -> +posX)
+    static double entryEastOffset;       ///< feet, NED East position offset (+East -> +posY)
+    static double entryAltOffset;        ///< feet, NED Down altitude offset (+Down -> -Altitude)
 
     // 034 US4 — craft variation parameters from ScenarioMetadata.craft*
     // (AFTER worker-side applyVariationScale ramping). Set by inputdev_autoc

@@ -46,7 +46,7 @@ Extra drag and slightly softer pitch authority to match the mushy feel seen in r
          The pitch trim gap is NOT a simple Cm_0 offset — likely involves
          alpha regime, launch dynamics, or CG_arm interaction.
          Reverted to original +0.015.  Keep drag/thrust changes only. -->
-    <m Cm_0="0.015" Cm_a="-0.55" Cm_q="-4.2" Cm_de="-0.36" />
+    <m Cm_0="0.015" Cm_a="-0.55" Cm_q="-1.0" Cm_de="-0.36" />
     <!-- Lift/stall tuning (019 step 2):
          CL_max=1.2 + CL_drop=0.1 + CD_stall=0 meant the wing barely stalls.
          Full pitch just mushes through — NN exploits this for survivable looping.
@@ -107,7 +107,7 @@ Extra drag and slightly softer pitch authority to match the mushy feel seen in r
          -0.05: close to original.  Motor mount height + vertical fin give
          real effective dihedral despite flat wing planform.  The fin behind
          the motor acts like a low dihedral equivalent. -->
-    <l Cl_b="-0.05" Cl_p="-0.47" Cl_r="0.05" Cl_dr="0" Cl_da="0.22" />
+    <l Cl_b="-0.0144" Cl_p="-0.135" Cl_r="0.0144" Cl_dr="0" Cl_da="0.0633" />
     <!-- 023: Cn_b 0.03→0.07, Cn_r -0.015→-0.04.  Real HB1 has vertical fin
          behind motor — significantly more yaw stability than a pure flying wing.
          Comparable to sailplanes with fin (F3F=0.038, Pilatus=0.044). -->
@@ -123,8 +123,8 @@ Extra drag and slightly softer pitch authority to match the mushy feel seen in r
          Revised: Cn_da=-0.010 (original), Cn_p=-0.008 (slight increase
          from -0.005), Cl_b=-0.03 (moderate dihedral correction).
          Target yaw/roll ratio ~0.08-0.12. -->
-    <n Cn_b="0.07" Cn_p="-0.008" Cn_r="-0.04" Cn_dr="0"
-       Cn_da="-0.010" />
+    <n Cn_b="0.043" Cn_p="-0.0049" Cn_r="-0.0246" Cn_dr="0"
+       Cn_da="-0.0062" />
   </aero>
   <config version="1">
     <descr_long>
@@ -133,9 +133,9 @@ Extra drag and slightly softer pitch authority to match the mushy feel seen in r
     <descr_short>
       <en>Streamer tuned</en>
     </descr_short>
-    <!-- Slightly heavier to include streamer hardware -->
-    <mass_inertia version="1" units="1" Mass="0.515" I_xx="0.024"
-       I_yy="0.0013" I_zz="0.026" I_xz="0" />
+    <!-- Synced to hb1_streamer.xml (043 t6 / 044 measured inertia + honest roll/pitch aero) -->
+    <mass_inertia version="1" units="1" Mass="0.510" I_xx="0.0069"
+       I_yy="0.0094" I_zz="0.016" I_xz="0" />
     <sound version="1">
       <sample filename="electric.wav" type="1" pitchfactor="0.007" maxvolume="1" />
     </sound>
@@ -165,13 +165,12 @@ Extra drag and slightly softer pitch authority to match the mushy feel seen in r
          flying config per specs/043-acro-dual-loop/contracts/inav-fw-rate-loop.md
          (derived from xiao/inav-hb1.cfg).
          ⛔ RATE control only — no attitude/self-levelling term (FR-019a).
-         ⚠️ Roll and pitch run materially different effective controllers: the
-         Gaussian P/D attenuation width scales with maxRate, so sigma is 61.2 deg/s
-         on roll vs 20.4 on pitch (research.md R8). -->
+         ⚠️ Roll and pitch run different Gaussian P/D attenuation widths:
+         sigma is 61.15 deg/s on roll (360 deg/s) vs 40.77 deg/s on pitch (240 deg/s). -->
     <!-- ⭐ commandScale = the 043 A/B knob (action space, FR-016 — ours, not an
          INAV parameter). Full NN/stick command maps to commandScale x maxRate.
-           1.00 = arm A: full cmd -> 360/120 deg/s  (aP ~ 0 at full stick)
-           0.25 = arm B: full cmd ->  90/ 30 deg/s  (aP >= 0.34, loop stays closed)
+           1.00 = full cmd -> 360/240 deg/s  (aP ~ 0 at full stick)
+           0.25 = full cmd ->  90/ 60 deg/s  (aP >= 0.34, loop stays closed)
          Measured against the 041-t7 ACRO flight: aP = exp(-17.33 f^2) depends
          ONLY on the commanded fraction f of maxRate, so lowering `rates` cannot
          fix it. Human pilot flew f ~ 0.05-0.11; the gen-63 policy pegged at

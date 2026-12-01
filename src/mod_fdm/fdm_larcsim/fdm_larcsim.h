@@ -120,6 +120,11 @@ class CRRC_AirplaneSim_Larcsim : public EOM01
     */
    virtual int ReloadParams(SimpleXMLTransfer* xml, 
                             SimpleXMLTransfer* cfg);
+
+   /**
+    * Model-local controllers loaded from this airplane's <config><controllers>.
+    */
+   const std::vector<Controller*>* getControllers() const override { return &controllers; }
   private:
 
    void LoadFromXML(SimpleXMLTransfer* xml, int nVerbosity);
@@ -227,7 +232,7 @@ class CRRC_AirplaneSim_Larcsim : public EOM01
    SCALAR servoLatchedAileron;   ///< aileron command latched at the last PWM frame
    SCALAR servoLatchedElevator;  ///< elevator command latched at the last PWM frame
    SCALAR servoPwmTimerSec;      ///< accumulates substep dt; latch fires at >= 20 ms
-   SCALAR thrustStateScale;      ///< lagged thrust scale (1.0 = full commanded)
+   SCALAR thrustThrottleState;   ///< 045 F-08: first-order lagged throttle command [0, 1] (tau = Global::thrustTau)
 
    SCALAR span_eff;  // span efficiency: Effective span  0.95 for most planes, 0.85 flying wing
    SCALAR CL_CD0;    // CL at minimum profile CD: 0.30 for 7037, 0.15 MH32, 0.0 RG15, AGxx, power

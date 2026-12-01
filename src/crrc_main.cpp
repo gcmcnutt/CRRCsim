@@ -52,6 +52,7 @@ If you'd like to help with CRRCSIM, then send me an email!
 #include <crrc_config.h>
 
 #include "global.h"
+#include "autoc/control/inav_fw_rate.h"  // 045 F-05 — applyEntryOffsetsNedFeet
 #include "defines.h"
 #include "crrc_loadair.h"
 #include "crrc_main.h"
@@ -253,13 +254,16 @@ void initialize_flight_model()
   theta += Global::entryPitchOffset;
   psi += Global::entryHeadingOffset;
 
-  // Entry position offsets (see specs/005-entry-fitness-ramp)
-  // NED mapping: North→-posX (crrcsim uses -Z for North), East→posY
-  posX += -Global::entryNorthOffset;
-  posY += Global::entryEastOffset;
-  Altitude += Global::entryAltOffset;
+  // Entry position offsets (045 F-05): EOM01 runway coordinates are NED feet
+  // (+X = North, +Y = East, Z = -Altitude = +Down), matching ScenarioMetadata's
+  // NED offset convention (+entryNorthOffset = North, +entryAltOffset = Down).
+  double alt_ft = static_cast<double>(Altitude);
+  autoc::control::applyEntryOffsetsNedFeet(
+      posX, posY, alt_ft,
+      Global::entryNorthOffset, Global::entryEastOffset, Global::entryAltOffset);
+  Altitude = static_cast<float>(alt_ft);
 #ifdef DETAILED_LOGGING
-  printf("VARIATIONS1: vel=%.2fx phi=%.1f° theta=%.1f° psi=%.1f° posN=%.1fm posE=%.1fm alt=%.1fm\n",
+  printf("VARIATIONS1: vel=%.2fx phi=%.1f° theta=%.1f° psi=%.1f° posN=%.1fft posE=%.1fft altDown=%.1fft\n",
          Global::entrySpeedFactor,
          Global::entryRollOffset * 180.0/M_PI,
          Global::entryPitchOffset * 180.0/M_PI,

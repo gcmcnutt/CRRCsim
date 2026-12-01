@@ -25,6 +25,7 @@
 #include <string>
 #include <iostream>
 #include <fstream>
+#include <vector>
 
 #include "fdm_inputs.h"
 #include "../mod_misc/SimpleXMLTransfer.h"
@@ -37,8 +38,9 @@
 #define FDM_LOG_WIND_IN     0
 #define FDM_LOG_AERO_OUT    0
 
-/* Forward declaration to avoid pulling in crrc_animation.h */
+/* Forward declarations to avoid pulling in crrc_animation.h / controller.h */
 class CRRCAnimation;
+class Controller;
 
 /**
  * Base class for handling the physics of an airplane.
@@ -123,6 +125,11 @@ class FDMBase
                             SimpleXMLTransfer* cfg) { return(0); };
 
    FDMEnviroment* GetEnv() { return(env); };
+
+   /**
+    * Model-local controllers owned by this FDM, or nullptr if none.
+    */
+   virtual const std::vector<Controller*>* getControllers() const { return nullptr; }
   
   private:
    

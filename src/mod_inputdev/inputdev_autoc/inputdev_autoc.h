@@ -68,16 +68,6 @@ using namespace std;
 #define COMPUTE_LATENCY_MSEC_DEFAULT 10         // Flight-measured 2026-09-05: fetch(2.9)+eval(1.6)+send(5.4)=9.9ms
 #define ENGAGE_DELAY_MSEC_DEFAULT 750           // Measured INAV MANUAL→autoc handoff delay (2026-04-07 flight)
 
-// Max angular rates — used only to express NN rate-equivalent command in
-// `rateCmdP/Q` diagnostic columns (see PidInternals). Behaviorally the NN
-// output is a direct surface deflection in [-1,+1]; no PID in the loop.
-// Real aircraft (Mar 27 flight): roll ~430°/s, pitch ~300°/s.
-// 026 attempted an external ACRO rate PID; it failed (fitness + bang-bang
-// got worse). See specs/026-nn-temporal-state/findings.md. 027 is pursuing
-// NN-internal memory instead.
-#define ACRO_MAX_RATE_ROLL  430.0               // flight measured max roll ≈ 7.50 rad/s
-#define ACRO_MAX_RATE_PITCH 300.0               // flight measured max pitch ≈ 5.24 rad/s
-
 // Settable at runtime (see inputdev_autoc.cpp).
 extern unsigned long gEvalUpdateIntervalMsec;
 extern unsigned long gComputeLatencyMsec;

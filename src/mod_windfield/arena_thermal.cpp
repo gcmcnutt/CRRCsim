@@ -7,6 +7,7 @@
  */
 
 #include "arena_thermal.h"
+#include "autoc/control/inav_fw_rate.h"  // 045 F-06 — computeThermalDriftFtps
 #include "../mod_misc/crrc_rand.h"
 #include "../mod_misc/ls_constants.h"
 #include "../global.h"
@@ -316,18 +317,18 @@ void ArenaThermalField::spawnThermals()
     }
 }
 
-void ArenaThermalField::update(float dt, float wind_vel, float wind_dir_deg)
+void ArenaThermalField::update(float dt, float wind_vel_ftps, float wind_dir_deg)
 {
     if (!config_.enabled || thermalCount_ == 0) {
         return;
     }
 
-    // Convert wind to x/y components (ft/s)
-    // wind_vel is in m/s from config, convert to ft/s
-    double wind_vel_ft = wind_vel * M_TO_FT;
-    double wind_rad = wind_dir_deg * M_PI / 180.0;
-    float wind_x = static_cast<float>(-wind_vel_ft * cos(wind_rad));
-    float wind_y = static_cast<float>(-wind_vel_ft * sin(wind_rad));
+    // 045 F-06: wind_vel_ftps is already in ft/s from cfg->wind->getVelocity()
+    // (same unit as windfield.cpp global thermal drift); do NOT multiply by M_TO_FT.
+    double drift_x = 0.0, drift_y = 0.0;
+    autoc::control::computeThermalDriftFtps(wind_vel_ftps, wind_dir_deg, drift_x, drift_y);
+    float wind_x = static_cast<float>(drift_x);
+    float wind_y = static_cast<float>(drift_y);
 
     for (int i = 0; i < thermalCount_; i++) {
         if (thermals_[i].update(dt, wind_x, wind_y, config_)) {

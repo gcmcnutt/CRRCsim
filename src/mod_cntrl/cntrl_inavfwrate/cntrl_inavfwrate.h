@@ -37,6 +37,12 @@ public:
                     TSimInputs* pInputsFromUser,
                     TSimInputs* pInputsToFDM);
 
+  // 045 #9 — effective full-stick angular rate setpoints [deg/s] = maxRate * commandScale.
+  // Single source of truth for diagnostic consumers (PidInternals::rateCmdP/Q)
+  // so logs can never silently drift from hb1_streamer.xml.
+  double effectiveMaxRollRateDps()  const { return gainsRoll_.maxRate  * cmdScaleRoll_; }
+  double effectiveMaxPitchRateDps() const { return gainsPitch_.maxRate * cmdScalePitch_; }
+
   virtual ~Cntrl_InavFwRate() {}
 
 private:
