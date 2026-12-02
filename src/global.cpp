@@ -104,3 +104,32 @@ double            Global::craftAccelScaleZ = 1.0;
 double            Global::craftAccelBiasX = 0.0;
 double            Global::craftAccelBiasY = 0.0;
 double            Global::craftAccelBiasZ = 0.0;
+
+// 045 simNoise parity upgrade — gyro bias (rad/s) & compass yaw offset (rad).
+double            Global::craftGyroBiasRadSX = 0.0;
+double            Global::craftGyroBiasRadSY = 0.0;
+double            Global::craftGyroBiasRadSZ = 0.0;
+double            Global::craftCompassYawRad = 0.0;
+
+autoc::control::CachedImuTransform Global::cachedImu{};
+
+void Global::rebuildCachedImu()
+{
+  autoc::control::ImuImperfections imp;
+  imp.misalignRollDeg  = craftImuMisalignRoll;
+  imp.misalignPitchDeg = craftImuMisalignPitch;
+  imp.misalignYawDeg   = craftImuMisalignYaw;
+  imp.gyroScaleX       = craftGyroScaleX;
+  imp.gyroScaleY       = craftGyroScaleY;
+  imp.gyroScaleZ       = craftGyroScaleZ;
+  imp.gyroBiasRadS[0]  = craftGyroBiasRadSX;
+  imp.gyroBiasRadS[1]  = craftGyroBiasRadSY;
+  imp.gyroBiasRadS[2]  = craftGyroBiasRadSZ;
+  imp.accelScaleX      = craftAccelScaleX;
+  imp.accelScaleY      = craftAccelScaleY;
+  imp.accelScaleZ      = craftAccelScaleZ;
+  imp.accelBiasX       = craftAccelBiasX;
+  imp.accelBiasY       = craftAccelBiasY;
+  imp.accelBiasZ       = craftAccelBiasZ;
+  cachedImu.build(imp, craftCompassYawRad);
+}

@@ -233,6 +233,10 @@ class CRRC_AirplaneSim_Larcsim : public EOM01
    SCALAR servoLatchedElevator;  ///< elevator command latched at the last PWM frame
    SCALAR servoPwmTimerSec;      ///< accumulates substep dt; latch fires at >= 20 ms
    SCALAR thrustThrottleState;   ///< 045 F-08: first-order lagged throttle command [0, 1] (tau = Global::thrustTau)
+   // 045 perf #5: cache 1 - exp(-dt / tau) across constant-dt/tau substeps (bitwise identical).
+   double thrustLagCachedDt_ = -1.0;
+   double thrustLagCachedTau_ = -1.0;
+   double thrustLagCachedAlpha_ = 1.0;
 
    SCALAR span_eff;  // span efficiency: Effective span  0.95 for most planes, 0.85 flying wing
    SCALAR CL_CD0;    // CL at minimum profile CD: 0.30 for 7037, 0.15 MH32, 0.0 RG15, AGxx, power

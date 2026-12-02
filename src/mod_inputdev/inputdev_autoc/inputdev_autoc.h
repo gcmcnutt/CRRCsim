@@ -36,9 +36,15 @@
 #include "autoc/nn/nn_input_computation.h"
 #include "autoc/eval/variation_generator.h"
 #include "autoc/eval/sensor_lpf.h"   // 044 FR-008 FcSensorFilterChain
+#include "autoc/eval/fitness_decomposition.h"  // 045 perf #1 ScoringParams + computeSingleScenarioScore
+#include "autoc/util/scenario_prng.h"          // 045 simNoise ClassPRNG
 #include "autoc/util/socket_wrapper.h"
 
 #include "crrcsim_tracker_helper.h"   // 030 M11.preA
+
+class FDMBase;
+class EOM01;
+class Cntrl_InavFwRate;
 
 #include <stdio.h>
 #include <iostream>
@@ -158,6 +164,19 @@ private:
   WorkerInit init_;
   EvalData evalData;
   EvalResults evalResults;
+  // 045 perf #1: compact worker-scored RPC response used when evalData.liteResults == true.
+  EvalResultsLite evalResultsLite_;
+  ScoringParams scoringParams_;
+  std::vector<EvalTick> liteScratchTicks_;
+  // 045 simNoise parity upgrade: per-scenario PRNG stream (ClassSubSeeds::simNoise)
+  // for gyro bias, compass yaw offset, and per-tick compute latency jitter.
+  autoc::util::ClassPRNG simNoisePRNG_{autoc::util::kSeedZeroSentinel};
+  // 045 perf #8: cached FDM / EOM01 / ACRO controller pointers (avoids per-tick
+  // dynamic_cast and controller vector scan).
+  mutable FDMBase* cachedFdm_ = nullptr;
+  mutable EOM01* cachedEom01_ = nullptr;
+  mutable const Cntrl_InavFwRate* cachedRateCtrl_ = nullptr;
+  void refreshFdmCache() const;
   std::vector<AircraftState> aircraftStates;
   // 041 T035 (FR-018a) — the per-tick step score and envelope accumulator,
   // computed IN the tick path so the reward and the observation are the same
@@ -199,7 +218,8 @@ private:
   // needing a default-constructed NNControllerBackend.
   NNGenome nnGenome;
   std::unique_ptr<NNControllerBackend> nnController_;
-  std::vector<Path> path;
+  // Points directly into init_.pathList[pathSelector] (no per-scenario vector copy).
+  const std::vector<Path>* activePath_ = nullptr;
 
   // 030 M11.preA — Tracker-mode helper (active when evalData.mode == "tracker").
   // Encapsulates source-cursor + beacon history + crash hull + per-tick

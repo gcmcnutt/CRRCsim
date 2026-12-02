@@ -949,10 +949,24 @@ int main(int argc,char **argv)
     
     Scheduler scheduler;
     EventHandler eventHandler(&scheduler);
-    
+
+    // 045 perf #2: In headless AUTOC mode (video.enabled == 0 => Global::gui == NULL),
+    // EventHandler (SDL_PollEvent over X11/Xvfb) is the ONLY object registered on
+    // scheduler, and headless AUTOC receives zero window/keyboard/mouse/joystick
+    // events. Skipping scheduler.Run() eliminates ~700M/gen Xvfb syscalls (~12-13%
+    // CPU) while leaving visual mode (video.enabled == 1, Global::gui != NULL) and
+    // all non-AUTOC input methods 100% untouched.
+    const bool skipHeadlessAutocScheduler =
+        (!Global::gui &&
+         Global::TXInterface &&
+         Global::TXInterface->inputMethod() == T_TX_Interface::eIM_autoc);
+
     while (Global::Simulation->getState() != STATE_EXIT)
     {
-      scheduler.Run();
+      if (!skipHeadlessAutocScheduler)
+      {
+        scheduler.Run();
+      }
 
       Global::TXInterface->getInputData(&Global::inputs);
       raiseInputEvent(Global::inputs);
@@ -978,105 +992,92 @@ int main(int argc,char **argv)
         CRRC_Random::insertData(Global::inputs.getRandNum());
       }
 
-      // get aircraft position from FDM
-      CRRCMath::Vector3 aircraft_pos = Video::FDM2Graphics(Global::aircraft->getPos());
-      float distance_to_model = (aircraft_pos - player_pos).norm();
-      
-      field_of_view = zoom_calc(distance_to_model);
+      // 045 perf #6: Skip HUD/zoom/verboseString formatting when headless (!Global::gui).
+      // Previously formatted 8 ftoStr() floats per outer frame into Global::verboseString
+      // and immediately discarded them on line 1079 (~3.5-4.5% of worker CPU).
+      CRRCMath::Vector3 aircraft_pos = CRRCMath::Vector3::Zero();
+      float distance_to_model = 0.0f;
+      if (Global::gui || Global::soundserver != (CRRCAudioServer*)0)
+      {
+        aircraft_pos = Video::FDM2Graphics(Global::aircraft->getPos());
+        distance_to_model = (aircraft_pos - player_pos).norm();
+      }
+
       if (Global::gui)
       {
+        field_of_view = zoom_calc(distance_to_model);
         Video::adjust_zoom(field_of_view);
-      }
-      
-      #if 0
-      Global::verboseString += " X: " + ftoStr(vFdmPos(0), 2, 2, true, false);
-      Global::verboseString += " Y: " + ftoStr(vFdmPos(1), 2, 2, true, false);
-      Global::verboseString += " Z: " + ftoStr(vFdmPos(2), 2, 2, true, false);
-      Global::verboseString += " Phi: " + ftoStr(Global::aircraft->getFDM()->getPhi() * SG_RADIANS_TO_DEGREES, 2, 2, true, false);
-      Global::verboseString += " Theta: " + ftoStr(Global::aircraft->getFDM()->getTheta() * SG_RADIANS_TO_DEGREES, 2, 2, true, false);
-      Global::verboseString += " Psi: " + ftoStr(Global::aircraft->getFDM()->getPsi() * SG_RADIANS_TO_DEGREES, 2, 2, true, false);
-      if (Global::gui)
+
+        #if 0
+        Global::verboseString += " X: " + ftoStr(vFdmPos(0), 2, 2, true, false);
+        Global::verboseString += " Y: " + ftoStr(vFdmPos(1), 2, 2, true, false);
+        Global::verboseString += " Z: " + ftoStr(vFdmPos(2), 2, 2, true, false);
+        Global::verboseString += " Phi: " + ftoStr(Global::aircraft->getFDM()->getPhi() * SG_RADIANS_TO_DEGREES, 2, 2, true, false);
+        Global::verboseString += " Theta: " + ftoStr(Global::aircraft->getFDM()->getTheta() * SG_RADIANS_TO_DEGREES, 2, 2, true, false);
+        Global::verboseString += " Psi: " + ftoStr(Global::aircraft->getFDM()->getPsi() * SG_RADIANS_TO_DEGREES, 2, 2, true, false);
         Global::gui->setVerboseText(Global::verboseString.c_str());
-      #else
-      switch (Global::nVerbosity)
-      {
-       case 3:
-        Global::verboseString += "FPS: " + itoStr(crrc_time->getGameFPS(), ' ', 1) + " ";
-        //fallthrough
-       case 2:
-        Global::verboseString += "FoV: " + ftoStr(field_of_view, 2, 1, false, false);
-        //fallthrough
-       case 1:
+        #else
+        switch (Global::nVerbosity)
         {
-          int NrOfMixers = T_TX_Mixer::NUM_MIXERS;
-          int mixer_on = false;
-          std::string drate = "OFF";
-          std::string mixers = "";
-          
-          if (Global::TXInterface->mixer != 0 && Global::TXInterface->mixer->enabled)
+         case 3:
+          Global::verboseString += "FPS: " + itoStr(crrc_time->getGameFPS(), ' ', 1) + " ";
+          //fallthrough
+         case 2:
+          Global::verboseString += "FoV: " + ftoStr(field_of_view, 2, 1, false, false);
+          //fallthrough
+         case 1:
           {
-            if (Global::TXInterface->mixer->dr_enabled)
-              drate = "ON";
-              
-            for (int n=0; n<NrOfMixers; n++)
-              if (Global::TXInterface->mixer->mixer_enabled[n])
-              {
-                if (mixer_on)
-                  mixers += ",";
-                mixers += itoStr(n+1, ' ', 1);
-                mixer_on = true;
-              }
-          }
-          if (!mixer_on)
-            mixers += "-"; 
+            int NrOfMixers = T_TX_Mixer::NUM_MIXERS;
+            int mixer_on = false;
+            std::string drate = "OFF";
+            std::string mixers = "";
+            
+            if (Global::TXInterface->mixer != 0 && Global::TXInterface->mixer->enabled)
+            {
+              if (Global::TXInterface->mixer->dr_enabled)
+                drate = "ON";
+                
+              for (int n=0; n<NrOfMixers; n++)
+                if (Global::TXInterface->mixer->mixer_enabled[n])
+                {
+                  if (mixer_on)
+                    mixers += ",";
+                  mixers += itoStr(n+1, ' ', 1);
+                  mixer_on = true;
+                }
+            }
+            if (!mixer_on)
+              mixers += "-"; 
 
-          Global::verboseString += 
-              "\nAil: " + ftoStr(Global::inputs.aileron,  2, 2, true, false)
-            + " Ele: "  + ftoStr(Global::inputs.elevator, 2, 2, true, false)
-            + " Rud: "  + ftoStr(Global::inputs.rudder,   2, 2, true, false)
-            + " Thr: "  + ftoStr(Global::inputs.throttle, 2, 2, true, false)
-            + " | D/r: " + drate
-            + "\nFlp: " + ftoStr(Global::inputs.flap,     2, 2, true, false)
-            + " Spo: "  + ftoStr(Global::inputs.spoiler,  2, 2, true, false)
-            + " Ret: "  + ftoStr(Global::inputs.retract,  2, 2, true, false)
-            + " Pit: "  + ftoStr(Global::inputs.pitch,    2, 2, true, false)
-            + " | Mix: " + mixers;
-        }
-        if (Global::gui)
+            Global::verboseString += 
+                "\nAil: " + ftoStr(Global::inputs.aileron,  2, 2, true, false)
+              + " Ele: "  + ftoStr(Global::inputs.elevator, 2, 2, true, false)
+              + " Rud: "  + ftoStr(Global::inputs.rudder,   2, 2, true, false)
+              + " Thr: "  + ftoStr(Global::inputs.throttle, 2, 2, true, false)
+              + " | D/r: " + drate
+              + "\nFlp: " + ftoStr(Global::inputs.flap,     2, 2, true, false)
+              + " Spo: "  + ftoStr(Global::inputs.spoiler,  2, 2, true, false)
+              + " Ret: "  + ftoStr(Global::inputs.retract,  2, 2, true, false)
+              + " Pit: "  + ftoStr(Global::inputs.pitch,    2, 2, true, false)
+              + " | Mix: " + mixers;
+          }
           Global::gui->setVerboseText(Global::verboseString.c_str());
-        else
-        {
-          static int verbose_print_c = 0;
-          if (++verbose_print_c >= 30)
-          {
-#ifdef DETAILED_LOGGING
-            Global::verboseString += "\n";
-            std::cout << Global::verboseString;
-#endif
-            verbose_print_c = 0;
-          }
-        }
-        break;
+          break;
 
-       default:
-        if (Global::gui)
-        {
+         default:
           Global::gui->setVerboseText("");
+          break;
         }
-        break;
-      }
-      #endif
+        #endif
 
-      if (Global::gui)
-      {
         Global::gui->doHUDCompass(field_of_view);
-      }
-      
-      if (Global::gui)
-      {
         Video::display();
+        Global::verboseString.clear();
       }
-      Global::verboseString = "";
+      else if (!Global::verboseString.empty())
+      {
+        Global::verboseString.clear();
+      }
 
 #ifdef LOG_FRAMES
       fprintf(fp, "%lu\n", (unsigned long)SDL_GetTicks());

@@ -54,6 +54,7 @@ void Cntrl_InavFwRate::Reset()
 {
   stateRoll_.reset();
   statePitch_.reset();
+  Global::rebuildCachedImu();
 }
 
 void Cntrl_InavFwRate::Calc(double      dt,
@@ -64,20 +65,12 @@ void Cntrl_InavFwRate::Calc(double      dt,
   const double RAD2DEG = 180.0 / M_PI;
   CRRCMath::Vector3 omega = fdm->getPQR();   // true body rates (p, q, r), rad/s
 
-  // 045 F-03: apply the same FC IMU board misalignment and per-axis gyro scale
-  // that inputdev_autoc::rawImuSample() applies to NN observations (one
-  // physical IMU feeds both INAV's rate loop and MSP telemetry). The 25 Hz
-  // gyro PT1 runs ONCE inside inavFwRateStep() (045 F-10).
-  autoc::control::ImuImperfections imu;
-  imu.misalignRollDeg  = Global::craftImuMisalignRoll;
-  imu.misalignPitchDeg = Global::craftImuMisalignPitch;
-  imu.misalignYawDeg   = Global::craftImuMisalignYaw;
-  imu.gyroScaleX       = Global::craftGyroScaleX;
-  imu.gyroScaleY       = Global::craftGyroScaleY;
-  imu.gyroScaleZ       = Global::craftGyroScaleZ;
+  // 045 F-03 + perf #5 + gyro bias: apply the precomputed per-scenario FC IMU
+  // misalignment, per-axis gyro scale, and gyro zero-rate bias (shared with
+  // inputdev_autoc::rawImuSample() — one physical IMU feeds both INAV's rate
+  // loop and MSP telemetry). The 25 Hz gyro PT1 runs ONCE inside inavFwRateStep().
   double gyroP = 0.0, gyroQ = 0.0, gyroR = 0.0;
-  autoc::control::applyImuGyroImperfections(
-      imu, omega(0), omega(1), omega(2), gyroP, gyroQ, gyroR);
+  Global::cachedImu.applyGyro(omega(0), omega(1), omega(2), gyroP, gyroQ, gyroR);
 
   // Recover the NN command ∈ [-1,+1] from the crrcsim stick convention that
   // inputdev_autoc::getInputData writes into pInputsFromUser:

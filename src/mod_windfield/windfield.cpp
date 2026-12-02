@@ -878,10 +878,8 @@ void calculate_gust(double dt, double altitude, double V_rel_wind, double b,
     return;
   
   v_V_local_airmass.normalize();
-  CRRCMath::Matrix33 WindToLocal = CRRCMath::make_matrix33(
-                                 v_V_local_airmass(0), -v_V_local_airmass(1), 0.,
-                                 v_V_local_airmass(1),  v_V_local_airmass(0), 0.,
-                                 0.,                      0.,                     1.);
+  const double wx = v_V_local_airmass(0);
+  const double wy = v_V_local_airmass(1);
   
   // linear and rotational gust velocity estimated using digital filter 
   // form of Dryden spectra, from MIL-HDBK-1797.
@@ -893,7 +891,9 @@ void calculate_gust(double dt, double altitude, double V_rel_wind, double b,
   double alt = altitude < 1000. ? (altitude > 10. ? altitude : 10) : 1000.;
   double factor = 1.0/(0.177 + 0.000823*alt);
 
-  double Lu = alt*pow(factor,1.2);
+  // 045 perf #3: single pow(factor, 0.4) reused for factor^1.2 = p04^3 and sigu.
+  const double p04 = pow(factor, 0.4);
+  double Lu = alt * (p04 * p04 * p04);
   double Lv = 0.5*Lu;
   double Lw = 0.5*alt;
   // 043 t4 (T088) -- per-scenario length-scale factor. MIL-HDBK low-altitude
@@ -908,32 +908,27 @@ void calculate_gust(double dt, double altitude, double V_rel_wind, double b,
   double pid3b = M_PI/(3.0*b);
   
   double sigw = 0.1*V_wind;
-  double sigu = sigw*pow(factor,0.4);
-  double sigv = sigu;
+  double sigu = sigw * p04;
   
-  // align length scale "u" with wind direction, then
-  // transform length scale from local to body frame
-  CRRCMath::Matrix33 L_tensor = CRRCMath::make_matrix33(
-                              Lu, 0., 0.,
-                              0., Lv, 0.,
-                              0., 0., Lw);
-  L_tensor = WindToLocal*(L_tensor*WindToLocal.transpose());
-  L_tensor = LocalToBody*(L_tensor*LocalToBody.transpose());
-  Lu = L_tensor(0,0);
-  Lv = L_tensor(1,1);
-  Lw = L_tensor(2,2);
-
-  // align sigma "u" with wind direction, then
-  // transform sigma from local to body frame
-  CRRCMath::Matrix33 s_tensor = CRRCMath::make_matrix33(
-                              sigu, 0., 0.,
-                              0., sigv, 0.,
-                              0., 0., sigw);
-  s_tensor = WindToLocal*(s_tensor*WindToLocal.transpose());
-  s_tensor = LocalToBody*(s_tensor*LocalToBody.transpose());
-  sigu = s_tensor(0,0);
-  sigv = s_tensor(1,1);
-  sigw = s_tensor(2,2);
+  // 045 perf #3: direct diagonal evaluation of
+  // LocalToBody * (WindToLocal * diag(d) * WindToLocal^T) * LocalToBody^T
+  // without allocating 3x3 Eigen temporaries or CommaInitializer multiplies.
+  // Note: MIL-HDBK low-altitude spec has sigv == sigu.
+  const double L[3][3] = {
+      {LocalToBody(0,0), LocalToBody(0,1), LocalToBody(0,2)},
+      {LocalToBody(1,0), LocalToBody(1,1), LocalToBody(1,2)},
+      {LocalToBody(2,0), LocalToBody(2,1), LocalToBody(2,2)}
+  };
+  double Lu_b, Lv_b, Lw_b, sigu_b, sigv_b, sigw_b;
+  autoc::control::transformDrydenDiagonals(
+      L, wx, wy, Lu, Lv, Lw, sigu, sigw,
+      Lu_b, Lv_b, Lw_b, sigu_b, sigv_b, sigw_b);
+  Lu = Lu_b;
+  Lv = Lv_b;
+  Lw = Lw_b;
+  sigu = sigu_b;
+  double sigv = sigv_b;
+  sigw = sigw_b;
 
   double temp = sqrt(2.0*Lw*b);
   double Lp   = temp/2.6;

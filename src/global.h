@@ -38,6 +38,7 @@
 
 // needed to make LOG() work without add. headers
 #include "mod_main/EventDispatcher.h"
+#include "autoc/control/inav_fw_rate.h"
 
 // There's no need to pull in the full headers here.
 // Just declare the classes and leave the responsibility
@@ -150,6 +151,18 @@ class Global
     static double craftAccelBiasX;       ///< g, per-axis accel bias
     static double craftAccelBiasY;
     static double craftAccelBiasZ;
+
+    // 045 simNoise parity upgrade — per-scenario gyro bias (rad/s) and
+    // compass/yaw world-Z heading offset (rad), drawn from ClassSubSeeds::simNoise.
+    static double craftGyroBiasRadSX;    ///< rad/s, constant zero-rate gyro bias X
+    static double craftGyroBiasRadSY;    ///< rad/s, constant zero-rate gyro bias Y
+    static double craftGyroBiasRadSZ;    ///< rad/s, constant zero-rate gyro bias Z
+    static double craftCompassYawRad;    ///< rad, world-Z (NED Down) yaw offset on qObs only
+
+    // 045 perf #5 — precomputed per-scenario IMU rotation matrix + quaternions.
+    // Rebuilt once per scenario reset via rebuildCachedImu().
+    static autoc::control::CachedImuTransform cachedImu;
+    static void rebuildCachedImu();
 };
 
 

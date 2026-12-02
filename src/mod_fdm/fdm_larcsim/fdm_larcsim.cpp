@@ -710,7 +710,7 @@ void CRRC_AirplaneSim_Larcsim::gear(TSimInputs* inputs, CRRCMath::Vector3& v_F, 
                 v_P_CG_Rwy,
                 v_R_omega_body,
                 v_V_local_rel_ground,
-                Psi);
+                getPsi());
 
   v_F = wheels.getForces();
   v_M = wheels.getMoments();
@@ -722,19 +722,26 @@ void CRRC_AirplaneSim_Larcsim::engine( SCALAR dt, TSimInputs* inputs, CRRCMath::
   v_F = CRRCMath::Vector3::Zero();
   v_M = CRRCMath::Vector3::Zero();
 
-  // 045 F-08: apply first-order throttle/thrust spool lag (tau = Global::thrustTau)
-  // to the commanded throttle BEFORE power->step(), so craftThrustTau genuinely
-  // lags throttle transients even when craftThrustScale == 1.0 (previously
-  // thrustStateScale only relaxed toward constant craftThrustScale, a no-op
-  // at nominal 1.0). Operate on a local copy so caller's inputs stay unmutated.
+  // 045 F-08 + perf #5: apply first-order throttle/thrust spool lag (tau = Global::thrustTau)
+  // to the commanded throttle BEFORE power->step(), caching alpha = 1 - exp(-dt / tau)
+  // across constant-dt/tau substeps (100% bitwise identical to stepFirstOrderLag).
   TSimInputs engineInputs;
   engineInputs.CopyFrom(inputs);
   engineInputs.pitch = 1;
-  thrustThrottleState = static_cast<SCALAR>(autoc::control::stepFirstOrderLag(
-      static_cast<double>(thrustThrottleState),
-      static_cast<double>(inputs->throttle),
-      static_cast<double>(dt),
-      Global::thrustTau));
+  const double dtD = static_cast<double>(dt);
+  const double tauD = Global::thrustTau;
+  if (tauD <= 0.0) {
+    thrustThrottleState = static_cast<SCALAR>(inputs->throttle);
+  } else if (dtD > 0.0) {
+    if (dtD != thrustLagCachedDt_ || tauD != thrustLagCachedTau_) {
+      thrustLagCachedDt_ = dtD;
+      thrustLagCachedTau_ = tauD;
+      thrustLagCachedAlpha_ = 1.0 - std::exp(-dtD / tauD);
+    }
+    const double cur = static_cast<double>(thrustThrottleState);
+    const double tgt = static_cast<double>(inputs->throttle);
+    thrustThrottleState = static_cast<SCALAR>(cur + (tgt - cur) * thrustLagCachedAlpha_);
+  }
   engineInputs.throttle = static_cast<float>(thrustThrottleState);
   power->step(dt, &engineInputs, v_V_wind_body*FT_TO_M, &v_F, &v_M);
 
@@ -910,9 +917,13 @@ void CRRC_AirplaneSim_Larcsim::aero(TSimInputs* inputs,
     + retract_drag*gear_ext;
   
   /* scale profile CD with Reynolds number via simple power law */
+  // 045 perf #7: fast sqrt(U_ref/V) when Uexp_CD == -0.5 (standard Re^-0.5 law).
   if (V_rel_wind > 0.1)
   {
-    CD_scaled = CD_all*pow(((double)V_rel_wind/(double)U_ref),Uexp_CD);
+    if (Uexp_CD == -0.5)
+      CD_scaled = CD_all * sqrt((double)U_ref / (double)V_rel_wind);
+    else
+      CD_scaled = CD_all * pow(((double)V_rel_wind / (double)U_ref), Uexp_CD);
   }
   else
   {
@@ -928,9 +939,10 @@ void CRRC_AirplaneSim_Larcsim::aero(TSimInputs* inputs,
   // which causes a drop of 0.4 (e.g.) from linear CL curve.
   // The harder the stall (that is CL_drop) the quicker this drag level
   // is approached.
-  dCD_left  = CD_stall*(1.0 - exp(-4.0*fabs(dCL_left )/0.4));
-  dCD_cent  = CD_stall*(1.0 - exp(-4.0*fabs(dCL_cent )/0.4));
-  dCD_right = CD_stall*(1.0 - exp(-4.0*fabs(dCL_right)/0.4));
+  // 045 perf #7: skip exp(0) when panel is not stalling (dCL == 0 -> dCD == 0).
+  dCD_left  = (dCL_left  != 0.) ? CD_stall*(1.0 - exp(-4.0*fabs(dCL_left )/0.4)) : 0.;
+  dCD_cent  = (dCL_cent  != 0.) ? CD_stall*(1.0 - exp(-4.0*fabs(dCL_cent )/0.4)) : 0.;
+  dCD_right = (dCL_right != 0.) ? CD_stall*(1.0 - exp(-4.0*fabs(dCL_right)/0.4)) : 0.;
 
   /* asymetric stall will cause roll and yaw moments */
   dCl = -0.25*(dCL_right - dCL_left)*eta_loc;
@@ -950,8 +962,9 @@ void CRRC_AirplaneSim_Larcsim::aero(TSimInputs* inputs,
   /* total CD, with induced and stall contributions */
   // Roll moment is due to asymmetric lift contributions
   // adding to induced drag. Approximately |Cl_w| = 0.5*|dCL|
+  const SCALAR cl_ind = fabs(CL) + fabs(2.0*Cl_w);
   CD = CD_scaled
-    + pow(fabs(CL) + fabs(2.0*Cl_w),2)*S_ref/(B_ref*B_ref*M_PI*span_eff)
+    + (cl_ind * cl_ind)*S_ref/(B_ref*B_ref*M_PI*span_eff)
       + 0.25*dCD_left + 0.5*dCD_cent + 0.25*dCD_right;
 
   /* total forces in body axes */
@@ -983,8 +996,8 @@ void CRRC_AirplaneSim_Larcsim::aero(TSimInputs* inputs,
   v_M(1) = Cm * QS * C_ref;
   v_M(2) = Cn * QS * B_ref;
 
-  // Capture physics trace for first N steps
-  if (gPhysicsStepCounter < MAX_TRACE_STEPS) {
+  // Capture physics trace for first N steps (045 perf #8: gate pre-extraction on elite reeval)
+  if (gTraceIsEliteReeval && gPhysicsStepCounter < MAX_TRACE_STEPS) {
     // Extract state from EOM01 base class
     CRRCMath::Vector3 pos = getPos();
     CRRCMath::Vector3 vel = getVel();

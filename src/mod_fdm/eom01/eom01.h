@@ -87,6 +87,9 @@ public:
   virtual double getQuatX() { return e_1; }
   virtual double getQuatY() { return e_2; }
   virtual double getQuatZ() { return e_3; }
+  // 045 perf #5: expose LocalToBody (= q_eb.inverse().toRotationMatrix()) directly
+  // so rawImuSample() avoids reconstructing + normalizing gp_quat every 5 ms substep.
+  const CRRCMath::Matrix33& getLocalToBody() const { return LocalToBody; }
   
   /**
    * returns velocity w.r.t. earth surface
@@ -232,6 +235,8 @@ protected:
   CRRCMath::Vector3 v_V_local;
   
   VECTOR_3    euler_angles_v;
+  bool        eulerDirty_;  // 045 perf #7: lazy Phi/Theta/Psi recomputed only on read
+  void        updateEulerIfDirty();
 # define Euler_angles_v   euler_angles_v
 # define Phi              euler_angles_v[0]
 # define Theta            euler_angles_v[1]

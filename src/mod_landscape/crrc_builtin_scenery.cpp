@@ -34,6 +34,7 @@
  */
 
 #include <crrc_config.h>
+#include <limits>
 
 #include "crrc_builtin_scenery.h"
 #include "../global.h"
@@ -739,8 +740,19 @@ int BuiltinSceneryDavis::getWindComponents(double X_cg, double Y_cg, double Z_cg
   float flWindVel = cfg->wind->getVelocity();
   // VARIATIONS1: Apply wind direction offset from scenario (radians -> degrees)
   double effectiveWindDir = cfg->wind->getDirection() + (Global::windDirectionOffset * 180.0 / M_PI);
-  *x_wind_velocity = -1 * flWindVel * cos(M_PI*effectiveWindDir/180);
-  *y_wind_velocity = -1 * flWindVel * sin(M_PI*effectiveWindDir/180);
+  // 045 perf #7: cache cos/sin(effectiveWindDir) across constant-direction calls
+  // (called 7x per outer tick by CalculateWind + CalculateWindGrad).
+  static double cachedWindDir = std::numeric_limits<double>::quiet_NaN();
+  static double cachedCos = 1.0;
+  static double cachedSin = 0.0;
+  if (effectiveWindDir != cachedWindDir) {
+    cachedWindDir = effectiveWindDir;
+    const double rad = M_PI * effectiveWindDir / 180.0;
+    cachedCos = cos(rad);
+    cachedSin = sin(rad);
+  }
+  *x_wind_velocity = -1 * flWindVel * cachedCos;
+  *y_wind_velocity = -1 * flWindVel * cachedSin;
   *z_wind_velocity = 0.;
 
   return 0;
