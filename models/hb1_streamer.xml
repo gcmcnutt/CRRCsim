@@ -178,7 +178,11 @@ Extra drag and slightly softer pitch authority to match the mushy feel seen in r
          f ~ 0.9 and ran the loop as pure feed-forward. See outcome.md. -->
     <controllers>
       <InavFwRate>
-        <roll  commandScale="1.0"
+        <!-- 045 T117: INAV control_profile 1 native rc_expo = 65 (manual_rc_expo = 0
+             untouched). At |cmd|=0.50, y=0.25625 (92.25 deg/s roll / 61.5 deg/s pitch),
+             raising P/D Gaussian attenuation aP from 0.013 to 0.320 (~25x stronger
+             damping) while preserving full 360/240 deg/s authority at |cmd|=1.0. -->
+        <roll  commandScale="1.0" rcExpo="65"
                kP="0.484" kI="0.750" kD="0.003675" kFF="1.613" maxRate="360"
                gyroLpfHz="25" dtermLpfHz="10" itermLockRateThresholdPct="40"
                engageThresholdPct="10" lockTimeMaxMs="500" itermLimitPct="33"
@@ -186,10 +190,10 @@ Extra drag and slightly softer pitch authority to match the mushy feel seen in r
         <!-- ARM C (adopted in sim & flight hardware): maxRate = 240 deg/s,
              matching xiao/inav-hb1.cfg (pitch_rate = 24 -> 240 deg/s,
              sigma = 40.77 deg/s). Full stick reaches 100% elevator while
-             keeping useful pitch rates (~58 deg/s, f=0.24 -> aP=0.36) inside
-             the damped region. Roll matches inav-hb1.cfg roll_rate = 36
-             (360 deg/s, sigma = 61.15 deg/s). -->
-        <pitch commandScale="1.0"
+             keeping useful pitch rates (~58-61.5 deg/s) inside the damped
+             region. Roll matches inav-hb1.cfg roll_rate = 36 (360 deg/s,
+             sigma = 61.15 deg/s). -->
+        <pitch commandScale="1.0" rcExpo="65"
                kP="0.484" kI="1.250" kD="0.002625" kFF="2.258" maxRate="240"
                gyroLpfHz="25" dtermLpfHz="10" itermLockRateThresholdPct="40"
                engageThresholdPct="10" lockTimeMaxMs="500" itermLimitPct="33"

@@ -348,13 +348,22 @@ int T_TX_InterfaceAUTOC::init(SimpleXMLTransfer *config)
         ? static_cast<unsigned long>(init_.computeLatencyMsec)
         : COMPUTE_LATENCY_MSEC_DEFAULT;
     gComputeLatencyMsec = parseIntervalFromEnv("AUTOC_COMPUTE_LATENCY_MSEC", initLatency);
+    if (!std::isfinite(init_.inavRcExpo) || init_.inavRcExpo < 0.0 || init_.inavRcExpo > 100.0) {
+      std::cerr << "[AUTOC] FATAL: WorkerInit.inavRcExpo=" << init_.inavRcExpo
+                << " out of valid INAV range [0, 100]." << std::endl;
+      std::exit(1);
+    }
     scoringParams_ = ScoringParams::fromWorkerInit(init_);
     std::cerr << "[AUTOC] simNoise: computeLatencyMsec=" << gComputeLatencyMsec
               << " (WorkerInit=" << init_.computeLatencyMsec << ")"
               << " jitterSigmaMsec=" << init_.computeLatencyJitterSigmaMsec
               << " gyroBiasSigmaDps=" << init_.craftGyroBiasSigmaDps
               << " compassYawSigmaDeg=" << init_.craftCompassYawSigmaDeg
+              << " inavRcExpo=" << init_.inavRcExpo
               << std::endl;
+    // If aircraft/FDM is already loaded, immediately validate XML rcExpo parity;
+    // otherwise refreshFdmCache() validates on first FDM bind after loadAirplane().
+    refreshFdmCache();
   }
 
   // 037 T001 -- take the control cadence from the primed WorkerInit. The autoc
@@ -608,13 +617,15 @@ void T_TX_InterfaceAUTOC::getInputData(TSimInputs *inputs)
       Global::entrySpeedFactor = activeScenario.entrySpeedFactor;
       Global::windDirectionOffset = activeScenario.windDirectionOffset;
 
-      // 030 V1.5 + 045 F-05 — tracker mode places chase 1.5 × trail_distance
-      // NORTH (+X) of source[0]=origin so chase starts 0.5 × trail_distance
-      // BEHIND trail-rabbit on the safe-cone side. crrc_main.cpp now applies
-      // NED offsets directly (+entryNorthOffset -> +posX, +entryAltOffset ->
-      // -Altitude), so no compensating sign negation is needed here.
+      // 030 V1.5 + 045 F-05 + Unified Surface 2 — tracker mode places chase
+      // 1.5 × effectiveTrail_m NORTH (+X) of source[0]=origin, where
+      // effectiveTrail_m = trailDistance + max(0, -fitGoalAlong). When
+      // TrailDistance=0.0 and FitGoalAlong=-3.0, chase starts 4.5 m behind
+      // target (1.5 m behind the -3.0 m peak, well clear of the 1 m crash hull).
+      const gp_scalar effectiveTrail_m =
+          init_.trailDistance + static_cast<gp_scalar>(std::max(0.0, -init_.fitGoalAlong));
       const gp_scalar trackerInitBiasNorth_m = (init_.mode == Mode::TRACKER)
-          ? static_cast<gp_scalar>(1.5) * init_.trailDistance
+          ? static_cast<gp_scalar>(1.5) * effectiveTrail_m
           : static_cast<gp_scalar>(0.0);
 
       // Entry position offsets (see specs/005-entry-fitness-ramp)
@@ -1332,7 +1343,9 @@ void T_TX_InterfaceAUTOC::getInputData(TSimInputs *inputs)
           init_.fitStreakThreshold,
           std::max(1, static_cast<int>(init_.fitStreakRampSec /
                                        (gEvalUpdateIntervalMsec / 1000.0))),
-          1.0 /* multiplier unused: raw step score only */);
+          1.0 /* multiplier unused: raw step score only */,
+          init_.fitCoreRadius, init_.fitApexOffset, init_.fitGoalAlong,
+          init_.fitCoreAngleDeg, init_.fitStreakDecayRatio);
 
       gp_vec3 rabbitPosition = gp_vec3::Zero();
       gp_vec3 tangent = stepScorePrevTangent_;
@@ -1391,7 +1404,9 @@ void T_TX_InterfaceAUTOC::getInputData(TSimInputs *inputs)
       // milliseconds so a cadence change re-derives rather than silently
       // rescales, LINEAR normalization against FitStreakRampSec.
       envelope_.advance(stepScore >= static_cast<float>(init_.fitStreakThreshold),
-                        static_cast<double>(gEvalUpdateIntervalMsec));
+                        static_cast<double>(gEvalUpdateIntervalMsec),
+                        init_.fitStreakRampSec,
+                        init_.fitStreakDecayRatio);
       const float envelopeSecs =
           static_cast<float>(envelope_.normalizedSecs(init_.fitStreakRampSec));
 
@@ -1739,9 +1754,11 @@ void T_TX_InterfaceAUTOC::getInputData(TSimInputs *inputs)
       CRRCMath::Vector3 omega = cachedEom01_->getOmegaBody();
       const double maxRollRadS  = cachedRateCtrl_ ? (cachedRateCtrl_->effectiveMaxRollRateDps()  * M_PI / 180.0) : 0.0;
       const double maxPitchRadS = cachedRateCtrl_ ? (cachedRateCtrl_->effectiveMaxPitchRateDps() * M_PI / 180.0) : 0.0;
+      const double rollExpo  = cachedRateCtrl_ ? cachedRateCtrl_->rollRcExpo()  : 0.0;
+      const double pitchExpo = cachedRateCtrl_ ? cachedRateCtrl_->pitchRcExpo() : 0.0;
       PidInternals pid;
-      pid.rateCmdP = static_cast<float>(rollCommand  * maxRollRadS);
-      pid.rateCmdQ = static_cast<float>(pitchCommand * maxPitchRadS);
+      pid.rateCmdP = static_cast<float>(autoc::control::applyInavRcExpo(rollCommand,  rollExpo)  * maxRollRadS);
+      pid.rateCmdQ = static_cast<float>(autoc::control::applyInavRcExpo(pitchCommand, pitchExpo) * maxPitchRadS);
       pid.rateAchP = static_cast<float>(omega(0));
       pid.rateAchQ = static_cast<float>(omega(1));
       pid.ffP = static_cast<float>(rollCommand);
@@ -1808,6 +1825,21 @@ void T_TX_InterfaceAUTOC::refreshFdmCache() const
           break;
         }
       }
+    }
+  }
+  // 045 Phase 0d (Constitution VII) — fail-loud if hb1_streamer.xml's rcExpo
+  // disagrees with WorkerInit.inavRcExpo (post-expo control_effort scorer).
+  if (cachedRateCtrl_) {
+    const double rollExpo  = cachedRateCtrl_->rollRcExpo();
+    const double pitchExpo = cachedRateCtrl_->pitchRcExpo();
+    if (std::abs(rollExpo  - init_.inavRcExpo) > 1e-6 ||
+        std::abs(pitchExpo - init_.inavRcExpo) > 1e-6) {
+      std::cerr << "[AUTOC] FATAL: Cntrl_InavFwRate XML rcExpo (roll=" << rollExpo
+                << ", pitch=" << pitchExpo << ") disagrees with WorkerInit.inavRcExpo ("
+                << init_.inavRcExpo << ", InavRcExpo in .ini) by > 1e-6. "
+                << "Sim XML and post-expo control_effort scorer must agree (Constitution VII)."
+                << std::endl;
+      std::exit(1);
     }
   }
 }

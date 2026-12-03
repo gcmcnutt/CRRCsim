@@ -42,6 +42,8 @@ public:
   // so logs can never silently drift from hb1_streamer.xml.
   double effectiveMaxRollRateDps()  const { return gainsRoll_.maxRate  * cmdScaleRoll_; }
   double effectiveMaxPitchRateDps() const { return gainsPitch_.maxRate * cmdScalePitch_; }
+  double rollRcExpo()               const { return gainsRoll_.rcExpo; }
+  double pitchRcExpo()              const { return gainsPitch_.rcExpo; }
 
   virtual ~Cntrl_InavFwRate() {}
 

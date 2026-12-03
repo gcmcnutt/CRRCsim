@@ -251,7 +251,9 @@ CrashReason CrrcsimTrackerHelper::tick(AircraftState& chaseState,
             static_cast<gp_scalar>(init.envelopeSpanHi),
             static_cast<gp_scalar>(init.envelopeCentroidRadius)};
         envelope_.advance(autoc::eval::perceivedInEnvelope(history_, envCfg),
-                          static_cast<double>(init.controlIntervalMsec));
+                          static_cast<double>(init.controlIntervalMsec),
+                          init.fitStreakRampSec,
+                          init.fitStreakDecayRatio);
         chaseState.setInEnvelope(envelope_.in_envelope);
         chaseState.setEnvelopeSecs(envelope_.normalizedSecs(init.fitStreakRampSec));
     }

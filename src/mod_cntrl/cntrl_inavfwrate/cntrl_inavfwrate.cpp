@@ -8,8 +8,10 @@
 #include "../../global.h"  // 045 F-03: FC IMU misalignment + gyro scale globals
 
 #include <algorithm>  // std::clamp
-#include <cmath>      // M_PI
+#include <cmath>      // M_PI, std::isfinite
 #include <iostream>   // startup log of the action-space scale
+#include <stdexcept>  // std::runtime_error
+#include <string>     // std::to_string
 
 autoc::control::InavFwRateGains
 Cntrl_InavFwRate::readAxis(SimpleXMLTransfer* cfg)
@@ -30,6 +32,14 @@ Cntrl_InavFwRate::readAxis(SimpleXMLTransfer* cfg)
   g.lockTimeMaxMs             = cfg->getDouble("lockTimeMaxMs");
   g.itermLimitPct             = cfg->getDouble("itermLimitPct");
   g.pidSumLimit               = cfg->getDouble("pidSumLimit");
+  g.rcExpo                    = cfg->getDouble("rcExpo");
+  if (!std::isfinite(g.rcExpo) || g.rcExpo < 0.0 || g.rcExpo > 100.0) {
+    std::cerr << "[InavFwRate] FATAL: rcExpo=" << g.rcExpo
+              << " out of valid INAV range [0, 100]" << std::endl;
+    throw std::runtime_error(
+        "Cntrl_InavFwRate: rcExpo out of valid INAV range [0, 100]: " +
+        std::to_string(g.rcExpo));
+  }
   return g;
 }
 
@@ -43,6 +53,8 @@ Cntrl_InavFwRate::Cntrl_InavFwRate(SimpleXMLTransfer* cfg)
   cmdScalePitch_ = cfg->getChild("pitch")->getDouble("commandScale");
   std::cerr << "[InavFwRate] commandScale roll=" << cmdScaleRoll_
             << " pitch=" << cmdScalePitch_
+            << " rcExpo roll=" << gainsRoll_.rcExpo
+            << " pitch=" << gainsPitch_.rcExpo
             << "  => full command commands "
             << (cmdScaleRoll_ * gainsRoll_.maxRate) << " / "
             << (cmdScalePitch_ * gainsPitch_.maxRate) << " deg/s"
