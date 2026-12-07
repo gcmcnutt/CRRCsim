@@ -53,6 +53,7 @@ public:
                       const ScenarioMetadata& meta,
                       const WorkerInit& init,
                       AircraftState& chaseState,
+                      const gp_quat& chaseTrueOrientation,
                       NNControllerBackend& nn);
 
     // Per-NN-tick body. chaseState is post-FDM-step (caller has just
@@ -73,6 +74,7 @@ public:
     //   - last_camera_view_ + last_target_sample_ populated for M2 dmp
     //   - chaseState.pitchCommand/rollCommand/throttleCommand updated by NN
     CrashReason tick(AircraftState& chaseState,
+                     const gp_quat& chaseTrueOrientation,
                      NNControllerBackend& nn,
                      const WorkerInit& init,
                      gp_scalar pCrashThisGen);
@@ -122,6 +124,7 @@ private:
     // last_target_sample_ for M2 dmp output.
     void projectAndShiftHistory(const SourceTickSample& target,
                                 const AircraftState& chaseState,
+                                const gp_quat& chaseTrueOrientation,
                                 const WorkerInit& init);
 
     size_t cursor_ = 0;

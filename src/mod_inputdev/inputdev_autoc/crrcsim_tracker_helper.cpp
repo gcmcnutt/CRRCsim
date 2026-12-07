@@ -38,6 +38,7 @@ void CrrcsimTrackerHelper::initScenario(const SourceScenarioTrajectory& source,
                                         const ScenarioMetadata& meta,
                                         const WorkerInit& init,
                                         AircraftState& chaseState,
+                                        const gp_quat& chaseTrueOrientation,
                                         NNControllerBackend& nn) {
     source_ = &source;
     cursor_ = 0;
@@ -116,7 +117,7 @@ void CrrcsimTrackerHelper::initScenario(const SourceScenarioTrajectory& source,
     if (!source_->samples.empty()) {
         const SourceTickSample& first = source_->samples.front();
         for (int i = 0; i < TrackerObservationRing::kDepth; ++i) {
-            projectAndShiftHistory(first, chaseState, init);
+            projectAndShiftHistory(first, chaseState, chaseTrueOrientation, init);
         }
     }
     // Cursor stays at 0 — first tick() consumes source[0] (the same sample
@@ -125,6 +126,7 @@ void CrrcsimTrackerHelper::initScenario(const SourceScenarioTrajectory& source,
 
 void CrrcsimTrackerHelper::projectAndShiftHistory(const SourceTickSample& target,
                                                   const AircraftState& chaseState,
+                                                  const gp_quat& chaseTrueOrientation,
                                                   const WorkerInit& init) {
     // 037 T022 — observations land in the deep ring; the 6-slot gather view
     // (history_) is materialized at the R5 lag offsets at the end of this
@@ -149,10 +151,13 @@ void CrrcsimTrackerHelper::projectAndShiftHistory(const SourceTickSample& target
         static_cast<gp_scalar>(init.controlIntervalMsec);
     // Nominal until applyCameraVariation moves it (T074: obstruction only).
     rule_cfg.obstruction_mount_offset = init.cameraConfig.mount_offset_body;
+    // 046 US3 — signal fidelity mode + composable REALISTIC layers from WorkerInit.
+    rule_cfg.signal_mode = init.trackerSignalMode;
+    rule_cfg.signal_layers = init.signalLayerConfig;
     autoc::eval::applyCameraVariation(rule_cfg, camera_variation_);
 
     const autoc::eval::PerceptionTickResult tick_result =
-        autoc::eval::projectPerceptionTick(chaseState, target, rule_cfg,
+        autoc::eval::projectPerceptionTick(chaseState, chaseTrueOrientation, target, rule_cfg,
                                            perception_carry_);
     const BeaconObservation& left = tick_result.left;
     const BeaconObservation& right = tick_result.right;
@@ -160,24 +165,12 @@ void CrrcsimTrackerHelper::projectAndShiftHistory(const SourceTickSample& target
     obs_ring_.push(tick_result.record);
     obs_ring_.materialize(history_);
 
-    // M2 dmp recording — mirror minisim's M8b populate.
+    // M2 dmp recording — camera rides on TRUE airframe pose (046 FR-005b).
     last_camera_view_.camera_pose_world_pos =
-        chaseState.getPosition() + chaseState.getOrientation() *
+        chaseState.getPosition() + chaseTrueOrientation *
         init.cameraConfig.mount_offset_body;
-    // 040 US6 FIX (2026-08-02) — record the VARIED orientation from rule_cfg,
-    // not the nominal one from WorkerInit.
-    //
-    // This recorded the nominal pose while the BEARINGS were being projected
-    // through the varied one, so the dmp claimed the camera pointed down the
-    // nominal boresight when it was actually up to 20 deg off. Two visible
-    // consequences: the renderer recovers mountQ = chase^-1 * (chase * nominal)
-    // = IDENTITY, so the POV reticle never moved between scenarios (operator:
-    // "each playback seems to show the same point of view"); and the 3D FOV
-    // pyramid drew the wrong cone. Training was never affected — the pose is
-    // dmp-only and never an NN input — but every downstream analysis of where
-    // the camera was pointing was wrong.
     last_camera_view_.camera_pose_world_orient =
-        chaseState.getOrientation() * rule_cfg.camera.mount_orientation_body;
+        chaseTrueOrientation * rule_cfg.camera.mount_orientation_body;
     // 040 T029 — FOV is DERIVED from the sensor grid (FR-003), so the dmp
     // records the derived value; there is no separately-configured field that
     // could disagree with the grid it was rendered from.
@@ -210,6 +203,7 @@ bool CrrcsimTrackerHelper::peekTargetGeometry(const WorkerInit& init,
 }
 
 CrashReason CrrcsimTrackerHelper::tick(AircraftState& chaseState,
+                                       const gp_quat& chaseTrueOrientation,
                                        NNControllerBackend& nn,
                                        const WorkerInit& init,
                                        gp_scalar pCrashThisGen) {
@@ -222,7 +216,7 @@ CrashReason CrrcsimTrackerHelper::tick(AircraftState& chaseState,
 
     // Step 1: project beacons + shift history (also populates last_camera_view_
     // + last_target_sample_ for M2 dmp recording).
-    projectAndShiftHistory(target, chaseState, init);
+    projectAndShiftHistory(target, chaseState, chaseTrueOrientation, init);
 
     // Step 1b (038 P0-D FR-P0H): advance situational-awareness state from the
     // freshly-projected "now" beacon observation. Visibility uses the sentinel
@@ -258,26 +252,9 @@ CrashReason CrrcsimTrackerHelper::tick(AircraftState& chaseState,
         chaseState.setEnvelopeSecs(envelope_.normalizedSecs(init.fitStreakRampSec));
     }
 
-    // 041 P2-2 — Es + boundary closure, from the same arena the gather and the
-    // egress check use. Same call M1 makes, same producer/copier split.
+    // 041 P2-2 — Es (unscaled diagnostic) + boundary closure, from the same arena.
+    // (046 Layout v5 retired SCORE_GRAD_*.)
     autoc::eval::writeCraftObservations(chaseState, init.flightArena);
-
-    // ⛔ 041 P2-2 — SCORE_GRAD_* IS DELIBERATELY ZERO IN M2, and the explicit
-    // write is here so the zero is a DECISION in the code rather than a
-    // default nobody looked at.
-    //
-    // The slot exists because the format break happens once and 043 will want
-    // it. It is not FILLED because M2 cannot legitimately have it yet: today's
-    // M2 tracks a RECORDED flight and perceives it only through the camera, so
-    // handing it the exact ∂score/∂position — which is computed from the true
-    // target geometry — would be an oracle it has no way to reproduce in the
-    // air. That is precisely what T038 refused for the M2 envelope estimator,
-    // and the same refusal applies here.
-    //
-    // 043 decides the source: phase 1 (virtual target + synthetic camera) can
-    // use the exact closed form legitimately; phase 2 (real craft, real
-    // beacons) must proxy it from span-based range estimation.
-    chaseState.setScoreGradBody(gp_vec3::Zero());
 
     // Step 2: gather tracker NN inputs. 044 FR-001: the shared craft block's
     // history ring is recorded here, once per tick, from this tick's sensors.

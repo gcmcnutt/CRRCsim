@@ -617,22 +617,29 @@ void T_TX_InterfaceAUTOC::getInputData(TSimInputs *inputs)
       Global::entrySpeedFactor = activeScenario.entrySpeedFactor;
       Global::windDirectionOffset = activeScenario.windDirectionOffset;
 
-      // 030 V1.5 + 045 F-05 + Unified Surface 2 — tracker mode places chase
-      // 1.5 × effectiveTrail_m NORTH (+X) of source[0]=origin, where
-      // effectiveTrail_m = trailDistance + max(0, -fitGoalAlong). When
-      // TrailDistance=0.0 and FitGoalAlong=-3.0, chase starts 4.5 m behind
-      // target (1.5 m behind the -3.0 m peak, well clear of the 1 m crash hull).
-      const gp_scalar effectiveTrail_m =
-          init_.trailDistance + static_cast<gp_scalar>(std::max(0.0, -init_.fitGoalAlong));
-      const gp_scalar trackerInitBiasNorth_m = (init_.mode == Mode::TRACKER)
-          ? static_cast<gp_scalar>(1.5) * effectiveTrail_m
-          : static_cast<gp_scalar>(0.0);
-
-      // Entry position offsets (see specs/005-entry-fitness-ramp)
-      // Scenario offsets are NED meters; CRRCSim operates in feet
-      Global::entryNorthOffset = (activeScenario.entryNorthOffset + trackerInitBiasNorth_m) / FEET_TO_METERS;
-      Global::entryEastOffset = activeScenario.entryEastOffset / FEET_TO_METERS;
-      Global::entryAltOffset = activeScenario.entryAltOffset / FEET_TO_METERS;
+      // 046 FR-005b — Target-anchored, arena-clamped chase spawn in tracker mode:
+      // anchor `1.5 × effectiveTrail_m` behind `source[0]` along target's initial
+      // velocity direction + chase's independent entry dither, clamped inside safe
+      // arena bounds. Pathgen mode keeps direct virtual-origin entry offsets.
+      if (init_.mode == Mode::TRACKER && !init_.sourceList.empty()) {
+        const gp_scalar effectiveTrail_m =
+            init_.trailDistance + static_cast<gp_scalar>(std::max(0.0, -init_.fitGoalAlong));
+        const size_t srcIdx = static_cast<size_t>(pathSelector) % init_.sourceList.size();
+        const auto& source = init_.sourceList.at(srcIdx);
+        const gp_vec3 tgtPos0 = source.samples.empty() ? gp_vec3::Zero() : source.samples.front().position;
+        const gp_vec3 tgtVel0 = source.samples.empty() ? gp_vec3::Zero() : source.samples.front().velocity;
+        const auto spawn = autoc::eval::computeTrackerChaseSpawnOffsets(
+            tgtPos0, tgtVel0, effectiveTrail_m,
+            activeScenario.entryNorthOffset, activeScenario.entryEastOffset, activeScenario.entryAltOffset,
+            init_.flightArena);
+        Global::entryNorthOffset = spawn.north_m / FEET_TO_METERS;
+        Global::entryEastOffset  = spawn.east_m  / FEET_TO_METERS;
+        Global::entryAltOffset   = spawn.alt_m   / FEET_TO_METERS;
+      } else {
+        Global::entryNorthOffset = activeScenario.entryNorthOffset / FEET_TO_METERS;
+        Global::entryEastOffset  = activeScenario.entryEastOffset  / FEET_TO_METERS;
+        Global::entryAltOffset   = activeScenario.entryAltOffset   / FEET_TO_METERS;
+      }
 
       // 034 US4 — craft variation parameters from ScenarioMetadata. These
       // arrive in this metadata block AFTER autoc-side applyVariationScale
@@ -724,7 +731,16 @@ void T_TX_InterfaceAUTOC::getInputData(TSimInputs *inputs)
         Global::rebuildCachedImu();
       }
 
-      autoc::util::ClassPRNG windPRNG(subseeds.wind);
+      // 046 FR-005b — Shared-wind airspace in tracker mode: pull subseeds.wind
+      // from sourceList[srcIdx].variation.scenarioSeed while keeping chase's own
+      // activeScenario.scenarioSeed for independent simNoise/entry/craft/hull draws.
+      uint32_t windSubSeed = subseeds.wind;
+      if (init_.mode == Mode::TRACKER && init_.trackerChaseUseSourceWind && !init_.sourceList.empty()) {
+        const size_t srcIdx = static_cast<size_t>(pathSelector) % init_.sourceList.size();
+        windSubSeed = autoc::util::deriveClassSubSeeds(
+            init_.sourceList.at(srcIdx).variation.scenarioSeed).wind;
+      }
+      autoc::util::ClassPRNG windPRNG(windSubSeed);
       const uint32_t drawnWindSeed = windPRNG.next();
       const uint32_t windSimSeed = init_.enableWindVariations
           ? drawnWindSeed : kDisabledWindSeed;
@@ -858,11 +874,12 @@ void T_TX_InterfaceAUTOC::getInputData(TSimInputs *inputs)
 
       // Virtual initial position = entry-variation deviation from canonical start.
       // Without variations: (0,0,0). With variations: (entryNorth, entryEast, entryAlt).
-      // 045 F-03: in M1, the policy observes the FC board-aligned quaternion
-      // q_sensed = q_true * q_{body<-imu} (consistent with rotated gyro/accel);
-      // tracker mode keeps q_true so camera_variation owns mount error cleanly.
-      const gp_quat observedInitialQuat =
-          trackerModeActive ? initialQuat : applyBoardAlignToQuat(initialQuat);
+      // 046 FR-005b — unified FC/IMU attitude observation across M1 and M2:
+      // aircraftState carries q_obs = applyBoardAlignToQuat(q_true) in BOTH modes
+      // so gyro, accel, and attitude share one FC frame (and CraftCompassYawSigmaDeg
+      // is live in M2). True airframe initialQuat is passed explicitly to
+      // trackerHelper_ for wing-mounted camera projection.
+      const gp_quat observedInitialQuat = applyBoardAlignToQuat(initialQuat);
       gp_vec3 virtualInitialPos = initialPos - pathOriginOffset;
       AircraftState initialState{0, initialSpeed, initialVel, observedInitialQuat, virtualInitialPos,
                                  static_cast<gp_scalar>(0.0f), static_cast<gp_scalar>(0.0f), static_cast<gp_scalar>(0.0f), 0};
@@ -905,7 +922,7 @@ void T_TX_InterfaceAUTOC::getInputData(TSimInputs *inputs)
         const auto& source = init_.sourceList.at(srcIdx);
         if (!source.samples.empty()) {
           trackerHelper_.initScenario(source, activeScenario, init_,
-                                      aircraftState, *nnController_);
+                                      aircraftState, initialQuat, *nnController_);
         }
       }
 
@@ -1068,8 +1085,7 @@ void T_TX_InterfaceAUTOC::getInputData(TSimInputs *inputs)
     aircraftState.setThisPathIndex(pathIndex);
     aircraftState.setRelVel(v);
     aircraftState.setVelocity(velocity_vector);
-    aircraftState.setOrientation(
-        trackerActiveTick ? q : applyBoardAlignToQuat(q));
+    aircraftState.setOrientation(applyBoardAlignToQuat(q));
     aircraftState.setPosition(p - pathOriginOffset);  // store virtual position
     // NN controller reads previous commands as feedback inputs — preserve them.
     aircraftState.setSimTimeMsec(simTimeMsec);
@@ -1190,8 +1206,12 @@ void T_TX_InterfaceAUTOC::getInputData(TSimInputs *inputs)
             liteScratchTicks_.push_back(std::move(tick));
           }
         }
+        const int srcTickCount = (trackerActiveTick && !init_.sourceList.empty())
+            ? static_cast<int>(init_.sourceList.at(
+                  static_cast<size_t>(pathSelector) % init_.sourceList.size()).samples.size())
+            : 0;
         ScenarioScore sc = computeSingleScenarioScore(
-            path, liteScratchTicks_, crashReason, scoringParams_);
+            path, liteScratchTicks_, crashReason, scoringParams_, srcTickCount);
         evalResultsLite_.scenarioScores.push_back(std::move(sc));
         evalResultsLite_.totalTicks += liteScratchTicks_.size();
 
@@ -1371,32 +1391,12 @@ void T_TX_InterfaceAUTOC::getInputData(TSimInputs *inputs)
       }
 
       float stepScore = 0.0f;
-      gp_vec3 scoreGradBody = gp_vec3::Zero();
       if (haveGeometry) {
         const gp_vec3 offset = aircraftState.getPosition() - rabbitPosition;
         const double along = offset.dot(tangent);
         const double lateralDist = (offset - along * tangent).norm();
         const auto terms = scorer.decomposeStepScore(along, lateralDist);
         stepScore = static_cast<float>(terms.score);
-
-        // 041 P2-2 (FR-039) — SCORE_GRAD_*: the improvement direction, from the
-        // SAME geometry and the SAME FitnessComputer instance that just
-        // produced the score. Computed here rather than in the gather for the
-        // producer/copier reason that governs every other new slot, and
-        // computed from `terms`' own inputs so the two can never describe
-        // different ticks.
-        //
-        // Weighted by the streak multiplier the tick would earn, because the
-        // gradient's DECISION value scales with how much reward is at stake:
-        // the same 0.1/m uphill matters five times more mid-streak than cold.
-        //
-        // ⚠️ `scorer` is constructed with multiplier 1.0 (raw step score only)
-        // and its streak state is not advanced here, so the multiplier is taken
-        // from the envelope accumulator that IS advanced below — one streak
-        // counter for the tick, not two.
-        const gp_vec3 gradWorld = scorer.scoreGradientWorld(offset, tangent);
-        // world → body, the same convention as inwardBodyDirection.
-        scoreGradBody = aircraftState.getOrientation().inverse() * gradWorld;
       }
 
       // The envelope accumulator. Mechanics are shared with M2
@@ -1410,42 +1410,13 @@ void T_TX_InterfaceAUTOC::getInputData(TSimInputs *inputs)
       const float envelopeSecs =
           static_cast<float>(envelope_.normalizedSecs(init_.fitStreakRampSec));
 
-      // 041 P2-2 — the streak multiplier this tick earns, from the SAME
-      // accumulator, using the SAME ramp the objective uses
-      // (FitnessComputer::applyStreak: 1 + (max−1)·count/stepsToMax, and
-      // envelopeSecs is already count/stepsToMax normalized and clamped).
-      // Derived from the one accumulator rather than a second streak counter —
-      // two counters that agree today is exactly the shape T036 was about.
-      const double scoreGradMultiplier =
-          1.0 + (init_.fitStreakMultiplierMax - 1.0) * static_cast<double>(envelopeSecs);
-
-      // M1 only. In tracker mode the flag is NOT the step score — it is the
-      // direct-perception estimate, produced inside trackerHelper_.tick() from
-      // what the camera actually returned (T038). Writing the exact geometric
-      // answer here would hand M2 an oracle it has no way to compute in the
-      // air, which is the whole distinction the two tasks exist to preserve.
-      //
-      // ⚠️ 041 P2-2: IN_ENVELOPE and ENVELOPE_SECS are no longer NN INPUTS —
-      // ablation showed zeroing IN_ENVELOPE *improves* path-5 score by 0.3% and
-      // ENVELOPE_SECS costs 0.2%, both inside noise, for two slots. The state
-      // below is still carried and still RECORDED: M2's perception estimator is
-      // built on the same accumulator, and the envelope trace is what the
-      // tracking metrics are read from.
       if (init_.mode != Mode::TRACKER) {
         aircraftState.setInEnvelope(envelope_.in_envelope);
         aircraftState.setEnvelopeSecs(static_cast<gp_scalar>(envelopeSecs));
       }
 
-      // 041 P2-2 — the score gradient, M1's exact closed form. Zero when there
-      // is no geometry this tick, which is the honest answer: no target, no
-      // uphill direction.
-      aircraftState.setScoreGradBody(
-          scoreGradBody * static_cast<gp_scalar>(scoreGradMultiplier));
-
-      // 041 P2-2 — Es and the boundary closure rate, mode-agnostic, both
-      // gathers copy them. Written from the SAME `init_.flightArena` the gather
-      // reads and the termination check enforces, so the energy datum and the
-      // containment floor cannot be two different heights.
+      // 041 P2-2 — Es (unscaled diagnostic) + boundary closure rate.
+      // (046 Layout v5 retired SCORE_GRAD_*.)
       autoc::eval::writeCraftObservations(aircraftState, init_.flightArena);
 
       // Body-frame SPECIFIC FORCE (T039) — mode-agnostic, both gathers copy it.
@@ -1481,7 +1452,7 @@ void T_TX_InterfaceAUTOC::getInputData(TSimInputs *inputs)
     if (init_.mode == Mode::TRACKER) {
       if (nnController_) {
         CrashReason trackerCrash =
-            trackerHelper_.tick(aircraftState, *nnController_, init_,
+            trackerHelper_.tick(aircraftState, q, *nnController_, init_,
                                 evalData.pCrashThisGen);
         if (trackerCrash != CrashReason::None && crashReason == CrashReason::None) {
           crashReason = trackerCrash;
