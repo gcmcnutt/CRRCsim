@@ -90,7 +90,12 @@ ScenarioMetadata makePerEvalMeta(const WorkerInit& init,
   meta.scenarioSequence = evalData.scenarioSequence;
   meta.bakeoffSequence = 0;
   meta.enableDeterministicLogging = evalData.isEliteReeval;
-  autoc::eval::applyVariationScale(meta, evalData.variationScale, init.flightArena);
+  // 046-t2: When tracker shares the M1 source's wind/airspace, keep
+  // windDirectionOffset at full scale (1.0) so chase always flies in the exact
+  // same wind field as the recorded target, while chase's independent entry
+  // pose/position dither and crash penalties ramp via VariationRampStep.
+  const bool rampWind = !(init.mode == Mode::TRACKER && init.trackerChaseUseSourceWind);
+  autoc::eval::applyVariationScale(meta, evalData.variationScale, init.flightArena, rampWind);
   return meta;
 }
 
@@ -922,7 +927,8 @@ void T_TX_InterfaceAUTOC::getInputData(TSimInputs *inputs)
         const auto& source = init_.sourceList.at(srcIdx);
         if (!source.samples.empty()) {
           trackerHelper_.initScenario(source, activeScenario, init_,
-                                      aircraftState, initialQuat, *nnController_);
+                                      aircraftState, initialQuat, *nnController_,
+                                      evalData.liteResults);
         }
       }
 

@@ -39,10 +39,12 @@ void CrrcsimTrackerHelper::initScenario(const SourceScenarioTrajectory& source,
                                         const WorkerInit& init,
                                         AircraftState& chaseState,
                                         const gp_quat& chaseTrueOrientation,
-                                        NNControllerBackend& nn) {
+                                        NNControllerBackend& nn,
+                                        bool liteMode) {
     source_ = &source;
     cursor_ = 0;
     hull_fired_count_ = 0;
+    lite_mode_ = liteMode;
 
     // 030 V1 priming — CrashHull config from WorkerInit (autoc-side reads
     // autoc-tracker.ini and ships once per worker, not per eval).
@@ -113,6 +115,22 @@ void CrrcsimTrackerHelper::initScenario(const SourceScenarioTrajectory& source,
                                 : autoc::eval::CameraDeltas{};
     }
 
+    // 046-t2 perf: build rule_cfg_ + applyCameraVariation ONCE per scenario
+    // instead of rebuilding 3 quaternions + copying 10 structs on every tick.
+    rule_cfg_ = autoc::eval::TickRuleConfig{};
+    rule_cfg_.camera = init.cameraConfig;
+    rule_cfg_.beacon_left = init.beaconLeftConfig;
+    rule_cfg_.beacon_right = init.beaconRightConfig;
+    rule_cfg_.airframe = init.airframeObstruction;
+    rule_cfg_.cep_gate_threshold = static_cast<gp_scalar>(init.cepGateThreshold);
+    rule_cfg_.signal = init.signalConfig;
+    rule_cfg_.acquisition = init.acquisitionConfig;
+    rule_cfg_.control_interval_ms = static_cast<gp_scalar>(init.controlIntervalMsec);
+    rule_cfg_.obstruction_mount_offset = init.cameraConfig.mount_offset_body;
+    rule_cfg_.signal_mode = init.trackerSignalMode;
+    rule_cfg_.signal_layers = init.signalLayerConfig;
+    autoc::eval::applyCameraVariation(rule_cfg_, camera_variation_);
+
     autoc::eval::resetPerceptionState(obs_ring_, sa_state_, perception_carry_, envelope_);
     if (!source_->samples.empty()) {
         const SourceTickSample& first = source_->samples.front();
@@ -132,32 +150,8 @@ void CrrcsimTrackerHelper::projectAndShiftHistory(const SourceTickSample& target
     // (history_) is materialized at the R5 lag offsets at the end of this
     // function. (Pre-037: 6-slot shift-left register.)
 
-    // 040 T011 (FR-031) — the projection + CEP-gated-separation rule now lives
-    // once in src/eval/tracker_tick_rule.cc, consumed identically by this
-    // PRODUCTION tick and by the test-only TrackerStepper reference. Config
-    // still arrives via WorkerInit (no ConfigManager on the crrcsim worker).
-    autoc::eval::TickRuleConfig rule_cfg;
-    rule_cfg.camera = init.cameraConfig;
-    rule_cfg.beacon_left = init.beaconLeftConfig;
-    rule_cfg.beacon_right = init.beaconRightConfig;
-    rule_cfg.airframe = init.airframeObstruction;
-    rule_cfg.cep_gate_threshold = static_cast<gp_scalar>(init.cepGateThreshold);
-    // 040 US4 — link budget + acquisition machine, both from WorkerInit. The
-    // worker has no ConfigManager, so these arrive over the RPC like every other
-    // scenario-invariant config.
-    rule_cfg.signal = init.signalConfig;
-    rule_cfg.acquisition = init.acquisitionConfig;
-    rule_cfg.control_interval_ms =
-        static_cast<gp_scalar>(init.controlIntervalMsec);
-    // Nominal until applyCameraVariation moves it (T074: obstruction only).
-    rule_cfg.obstruction_mount_offset = init.cameraConfig.mount_offset_body;
-    // 046 US3 — signal fidelity mode + composable REALISTIC layers from WorkerInit.
-    rule_cfg.signal_mode = init.trackerSignalMode;
-    rule_cfg.signal_layers = init.signalLayerConfig;
-    autoc::eval::applyCameraVariation(rule_cfg, camera_variation_);
-
     const autoc::eval::PerceptionTickResult tick_result =
-        autoc::eval::projectPerceptionTick(chaseState, chaseTrueOrientation, target, rule_cfg,
+        autoc::eval::projectPerceptionTick(chaseState, chaseTrueOrientation, target, rule_cfg_,
                                            perception_carry_);
     const BeaconObservation& left = tick_result.left;
     const BeaconObservation& right = tick_result.right;
@@ -166,28 +160,31 @@ void CrrcsimTrackerHelper::projectAndShiftHistory(const SourceTickSample& target
     obs_ring_.materialize(history_);
 
     // M2 dmp recording — camera rides on TRUE airframe pose (046 FR-005b).
-    last_camera_view_.camera_pose_world_pos =
-        chaseState.getPosition() + chaseTrueOrientation *
-        init.cameraConfig.mount_offset_body;
-    last_camera_view_.camera_pose_world_orient =
-        chaseTrueOrientation * rule_cfg.camera.mount_orientation_body;
-    // 040 T029 — FOV is DERIVED from the sensor grid (FR-003), so the dmp
-    // records the derived value; there is no separately-configured field that
-    // could disagree with the grid it was rendered from.
-    last_camera_view_.camera_fov_h_deg =
-        static_cast<float>(init.cameraConfig.fovHDeg());   // raw-ok: cereal byte-format member
-    last_camera_view_.camera_fov_v_deg =
-        static_cast<float>(init.cameraConfig.fovVDeg());   // raw-ok: cereal byte-format member
+    // 046-t2 perf: in liteResults (training pop) mode, computeSingleScenarioScore
+    // only reads beacon_left/right CEP, so skip unused world-pose quaternion math.
+    if (!lite_mode_) {
+        last_camera_view_.camera_pose_world_pos =
+            chaseState.getPosition() + chaseTrueOrientation *
+            init.cameraConfig.mount_offset_body;
+        last_camera_view_.camera_pose_world_orient =
+            chaseTrueOrientation * rule_cfg_.camera.mount_orientation_body;
+        last_camera_view_.camera_fov_h_deg =
+            static_cast<float>(init.cameraConfig.fovHDeg());   // raw-ok: cereal byte-format member
+        last_camera_view_.camera_fov_v_deg =
+            static_cast<float>(init.cameraConfig.fovVDeg());   // raw-ok: cereal byte-format member
+    }
     last_camera_view_.beacon_left = left;
     last_camera_view_.beacon_right = right;
 
     last_target_sample_.position = target.position;
-    last_target_sample_.orientation = target.orientation;
+    if (!lite_mode_) {
+        last_target_sample_.orientation = target.orientation;
+        last_target_sample_.inside_crash_hull =
+            isInsideHull(crash_hull_, chaseState.getPosition(), target.position);
+    }
     last_target_sample_.velocity = target.velocity;
     last_target_sample_.trail_rabbit_position =
         computeTrailRabbit(target, init.trailDistance);
-    last_target_sample_.inside_crash_hull =
-        isInsideHull(crash_hull_, chaseState.getPosition(), target.position);
 }
 
 bool CrrcsimTrackerHelper::peekTargetGeometry(const WorkerInit& init,
