@@ -769,10 +769,15 @@ void T_TX_InterfaceAUTOC::getInputData(TSimInputs *inputs)
           windBaseCaptured = true;
         }
         const auto draws = autoc::eval::drawWindVariation(windPRNG);
+        // 046-t2: pin wind envelope realization at 1.0 when tracker shares M1
+        // source wind so speed/turb/gust/thermals match M1 identically from Gen 1.
+        const bool pinFullWind =
+            (init_.mode == Mode::TRACKER && init_.trackerChaseUseSourceWind);
         const auto wr = autoc::eval::realizeWindVariation(
             init_.windVariation, draws,
             windBaseFtps * FEET_TO_METERS, windBaseTurb,
-            static_cast<double>(evalData.variationScale),
+            autoc::eval::effectiveWindRampScale(
+                static_cast<double>(evalData.variationScale), pinFullWind),
             init_.enableWindVariations);
         cfg->wind->setVelocity(wr.windSpeedMps / FEET_TO_METERS);
         cfg->wind->setTurbulence(wr.turbIntensity);
