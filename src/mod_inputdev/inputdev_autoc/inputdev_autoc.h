@@ -136,6 +136,12 @@ private:
   bool isHeadless = false;           // set in init() from video.enabled — diagnostic only (both modes use the same cadence path)
   bool simCrashed = false;
 
+  // 046 Phase 5B: per-scenario frozen horizontal wind snapshot (NED, m/s, z=0)
+  // for all-attitude estimated airspeed (slot #50 AIRSPEED / vel).
+  bool windSnapshotCaptured_ = false;
+  gp_vec3 windSnapshotErrorNed_ = gp_vec3::Zero();
+  gp_vec3 windSnapshotNed_ = gp_vec3::Zero();
+
   gp_scalar pitchCommand = 0;
   gp_scalar rollCommand = 0;
   gp_scalar throttleCommand = 0;

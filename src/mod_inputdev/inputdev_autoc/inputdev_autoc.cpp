@@ -33,7 +33,8 @@
 #include "inputdev_autoc.h"
 #include "autoc/control/inav_fw_rate.h"      // 045 F-03/F-08 — IMU imperfections, INAV throttle curve
 #include "autoc/eval/scenario_meta_apply.h"  // 030 V1.5 — applyVariationScale
-#include "autoc/eval/wind_variation.h"       // 043 t4 — per-scenario wind envelope
+#include "autoc/eval/wind_variation.h"
+#include "autoc/eval/airspeed_estimator.h"       // 043 t4 — per-scenario wind envelope
 #include "autoc/eval/specific_force.h"
 #include "autoc/eval/variation_generator.h"
 #include "autoc/util/scenario_prng.h"        // 033 — deriveClassSubSeeds
@@ -789,6 +790,12 @@ void T_TX_InterfaceAUTOC::getInputData(TSimInputs *inputs)
 
       Global::Simulation->reset(windSimSeed);
       simCrashed = false;
+      windSnapshotCaptured_ = false;
+      windSnapshotNed_ = gp_vec3::Zero();
+      {
+        std::mt19937 windEstRng(subseeds.simNoise ^ 0x57494E44u);
+        windSnapshotErrorNed_ = autoc::eval::drawWindSnapshotErrorNed(windEstRng);
+      }
       lastUpdateTimeMsec = 0;
       pathIndex = 0;
       rabbitOdometer = 0.0f;
@@ -1092,22 +1099,15 @@ void T_TX_InterfaceAUTOC::getInputData(TSimInputs *inputs)
       }
     }
 
-    // Update sim state in AircraftState in-place to preserve temporal history
-    aircraftState.setThisPathIndex(pathIndex);
-    aircraftState.setRelVel(v);
-    aircraftState.setVelocity(velocity_vector);
-    aircraftState.setOrientation(applyBoardAlignToQuat(q));
-    aircraftState.setPosition(p - pathOriginOffset);  // store virtual position
-    // NN controller reads previous commands as feedback inputs — preserve them.
-    aircraftState.setSimTimeMsec(simTimeMsec);
     // 038 P0-D-3: record the steady wind (local airmass, NED, m/s) the FDM
-    // applied this tick, so realized gusty wind is auditable in the dmp
-    // (previously never set → zeros). getLastLocalAirmass() is NED ft/s;
-    // convert to m/s exactly like velocity_vector above. eom01 is non-null here
-    // (checked at the quaternion access above).
+    // applied this tick, so realized gusty wind is auditable in the dmp.
+    // 046 Phase 5B: also read before setRelVel so tick-0 captures the frozen
+    // horizontal wind snapshot (z=0 + per-scenario residual error) used to
+    // compute all-attitude estimated airspeed for slot #50 (AIRSPEED / vel).
+    gp_vec3 windNed = gp_vec3::Zero();
     {
       CRRCMath::Vector3 windLocalFtps = eom01->getLastLocalAirmass();  // NED, ft/s
-      gp_vec3 windNed{
+      windNed = gp_vec3{
           static_cast<gp_scalar>(windLocalFtps(0) * FEET_TO_METERS),  // North
           static_cast<gp_scalar>(windLocalFtps(1) * FEET_TO_METERS),  // East
           static_cast<gp_scalar>(windLocalFtps(2) * FEET_TO_METERS)   // Down
@@ -1115,8 +1115,24 @@ void T_TX_InterfaceAUTOC::getInputData(TSimInputs *inputs)
       if (isnan(windNed[0]) || isnan(windNed[1]) || isnan(windNed[2])) {
         windNed = gp_vec3::Zero();
       }
-      aircraftState.setWindVelocity(windNed);
+      if (!windSnapshotCaptured_) {
+        windSnapshotNed_ = autoc::eval::makeSimWindSnapshot(
+            windNed, windSnapshotErrorNed_, init_.enableWindVariations);
+        windSnapshotCaptured_ = true;
+      }
     }
+    const gp_scalar estAirspeed = autoc::eval::estimateAirspeedFromWindSnapshot(
+        velocity_vector, windSnapshotNed_);
+
+    // Update sim state in AircraftState in-place to preserve temporal history
+    aircraftState.setThisPathIndex(pathIndex);
+    aircraftState.setRelVel(estAirspeed);
+    aircraftState.setVelocity(velocity_vector);
+    aircraftState.setOrientation(applyBoardAlignToQuat(q));
+    aircraftState.setPosition(p - pathOriginOffset);  // store virtual position
+    // NN controller reads previous commands as feedback inputs — preserve them.
+    aircraftState.setSimTimeMsec(simTimeMsec);
+    aircraftState.setWindVelocity(windNed);
     aircraftState.setRabbitOdometer(rabbitOdometer);
     aircraftState.setRabbitSpeed(crrcsimRabbitSpeed);
 
