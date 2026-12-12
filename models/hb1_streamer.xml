@@ -48,7 +48,12 @@ Extra drag and slightly softer pitch authority to match the mushy feel seen in r
          Reverted to original +0.015.  Keep drag/thrust changes only. -->
     <!-- 046 Flight 2 plant sync (2026-12-08): stiff fresh-band airframe
          (3.22 Hz pitch short-period) + confirmed fw_ff_pitch = 50. -->
-    <m Cm_0="0.015" Cm_a="-0.85" Cm_q="-1.0" Cm_de="-0.52" />
+    <!-- 046 Flight-2 + Flight-3 Bode fit (2026-12-12, streamer-on Article 1,
+         fw_ff_pitch=50 / kFF=1.613): real measured H(1.2-2.2Hz)=1.31-1.40 (-61..-69°),
+         H(2.2-3.2Hz)=1.70-1.90, H_aero=519-525 deg/s/de. Previous T016 values
+         (Cm_a=-0.85, Cm_de=-0.52) dropped sim H(1.2-2.2Hz) to 0.81 (-35°), causing
+         046-air to learn +0.84*gyrQ positive feedback and PIO at 1.90 Hz in flight. -->
+    <m Cm_0="0.015" Cm_a="-0.60" Cm_q="-1.0" Cm_de="-0.68" />
     <!-- Lift/stall tuning (019 step 2):
          CL_max=1.2 + CL_drop=0.1 + CD_stall=0 meant the wing barely stalls.
          Full pitch just mushes through — NN exploits this for survivable looping.
