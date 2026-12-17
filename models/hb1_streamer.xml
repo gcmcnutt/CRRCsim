@@ -24,7 +24,16 @@ Extra drag and slightly softer pitch authority to match the mushy feel seen in r
   </changelog>
   <aero version="1" units="1">
     <!-- Reference speed lowered to match ~10-11 m/s cruise with streamer -->
-    <ref chord="0.178" span="0.762" area="0.136" speed="11.0" />
+    <!-- 047 multi-flight cruise/drag/thrust + Cn_r2 calibration (2026-12-16):
+         Centered on Article 1 Flights 1, 2, and 4 (idle glide ~12.6 m/s @ vz=-3.25,
+         mid cruise 0.55 thr ~15.2 m/s, fast cruise 0.75 thr ~18.4 m/s, level full
+         throttle ~21.7 m/s; CraftDragSigma=0.15 spans Flight 2 heavy streamer to
+         Flight 4 light drag). Uexp_CD=+0.5 models turbulent streamer flutter drag
+         scaling (and fast-paths via sqrt() in fdm_larcsim.cpp). Cm_de nudged
+         -0.68 -> -0.63 to preserve Flight 2+3 closed-loop pitch Bode at higher qbar
+         (|H(1.7 Hz)|=1.53, |H(2.7 Hz)|=1.77, Roll 1.7 Hz=1.29). Cn_r2=-0.5 bounds
+         deep-stall flat spins (<500 deg/s vs >2,100 deg/s) with <1% normal-turn delta. -->
+    <ref chord="0.178" span="0.762" area="0.136" speed="15.5" />
     <!-- 023: CG_arm 0.25→0.28, real craft is more neutral pitch trim.
          At 0.25 the sim nose-dives on throttle cut instead of mushing level. -->
     <misc Alpha_0="0" eta_loc="0.25" CG_arm="0.28" span_eff="0.82" />
@@ -53,7 +62,7 @@ Extra drag and slightly softer pitch authority to match the mushy feel seen in r
          H(2.2-3.2Hz)=1.70-1.90, H_aero=519-525 deg/s/de. Previous T016 values
          (Cm_a=-0.85, Cm_de=-0.52) dropped sim H(1.2-2.2Hz) to 0.81 (-35°), causing
          046-air to learn +0.84*gyrQ positive feedback and PIO at 1.90 Hz in flight. -->
-    <m Cm_0="0.015" Cm_a="-0.60" Cm_q="-1.0" Cm_de="-0.68" />
+    <m Cm_0="0.015" Cm_a="-0.60" Cm_q="-1.0" Cm_de="-0.63" />
     <!-- Lift/stall tuning (019 step 2):
          CL_max=1.2 + CL_drop=0.1 + CD_stall=0 meant the wing barely stalls.
          Full pitch just mushes through — NN exploits this for survivable looping.
@@ -93,7 +102,7 @@ Extra drag and slightly softer pitch authority to match the mushy feel seen in r
          F=6.5 stays — thrust OK (full power sim 15 vs flight 17, close enough). -->
     <!-- 023 flight-data comparison: sim cruise at 81% throttle, real at 60%.
          CD_prof 0.18→0.15 (17% less drag) + thrust F 6.5→7.5 (15% more) to close gap. -->
-    <drag CD_prof="0.15" Uexp_CD="-0.5" CD_stall="0.10" CD_CLsq="0.04" CD_AIsq="0.05"
+    <drag CD_prof="0.095" Uexp_CD="0.5" CD_stall="0.10" CD_CLsq="0.04" CD_AIsq="0.05"
        CD_ELsq="0.05" />
     <Y CY_b="-0.12" CY_p="-0.05" CY_r="0.08" CY_dr="0" CY_da="0.03" />
     <!-- Roll: 020 pass 2. BIG1(0.10/-0.55)=0.41× flt, BIG2(0.14/-0.39)=2.15× flt. Split: target ~1× -->
@@ -130,7 +139,7 @@ Extra drag and slightly softer pitch authority to match the mushy feel seen in r
          Revised: Cn_da=-0.010 (original), Cn_p=-0.008 (slight increase
          from -0.005), Cl_b=-0.03 (moderate dihedral correction).
          Target yaw/roll ratio ~0.08-0.12. -->
-    <n Cn_b="0.043" Cn_p="-0.0049" Cn_r="-0.0246" Cn_dr="0"
+    <n Cn_b="0.043" Cn_p="-0.0049" Cn_r="-0.0246" Cn_r2="-0.5" Cn_dr="0"
        Cn_da="-0.0062" />
   </aero>
   <config version="1">
@@ -151,13 +160,13 @@ Extra drag and slightly softer pitch authority to match the mushy feel seen in r
            Steady flight analysis: flight cruises 14m/s at 20-40% power.
            Idle glide should be ~10m/s not 16m/s — need more drag. -->
       <!-- 023: F 6.5→7.5 to match real cruise throttle (~60% vs sim 81%) -->
-      <automagic F="7.5" V="11.1">
+      <automagic F="3.2" V="15.5">
         <battery throttle_min="0">
           <automagic T="420" />
           <shaft J="0" brake="0">
             <propeller D="0.127" H="0.114" J="0" n_fold="5" />
             <engine>
-              <automagic omega_p="2827" eta_opt="0.78" eta="0.7" />
+              <automagic omega_p="2827" eta_opt="0.78" eta="0.35" />
             </engine>
           </shaft>
         </battery>

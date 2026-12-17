@@ -189,6 +189,7 @@ class CRRC_AirplaneSim_Larcsim : public EOM01
    SCALAR  CY_r;     //  side-force  / yaw-rate
    SCALAR  Cl_r;     //  roll-moment / yaw-rate
    SCALAR  Cn_r;     //  yaw-moment  / yaw-rate  (yaw damping)
+   SCALAR  Cn_r2;    //  047 FR-002: quadratic yaw damping (Cn_r2 * Rhat * |Rhat|, default 0.0)
    
    SCALAR  CL_de;    //  lift-force   / elevator
    SCALAR  Cm_de;    //  pitch-moment / elevator

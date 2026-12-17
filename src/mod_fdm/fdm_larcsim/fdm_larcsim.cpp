@@ -411,6 +411,7 @@ CRRC_AirplaneSim_Larcsim::CRRC_AirplaneSim_Larcsim(const char* filename, FDMEnvi
   
   power = 0;
   CD_stall = 0.05;
+  Cn_r2 = 0.0;
   LoadFromXML(fileinmemory, cfg->getInt("airplane.verbosity", 5));
   
   delete fileinmemory;
@@ -421,6 +422,7 @@ CRRC_AirplaneSim_Larcsim::CRRC_AirplaneSim_Larcsim(SimpleXMLTransfer* xml, FDMEn
 {
   power = 0;
   CD_stall = 0.05;
+  Cn_r2 = 0.0;
   LoadFromXML(xml, cfg->getInt("airplane.verbosity", 5));
 }
 
@@ -512,6 +514,7 @@ void CRRC_AirplaneSim_Larcsim::LoadFromXML(SimpleXMLTransfer* xml, int nVerbosit
   Cn_b  = i->getDouble("Cn_b");
   Cn_p  = i->getDouble("Cn_p");
   Cn_r  = i->getDouble("Cn_r");
+  Cn_r2 = i->getDouble("Cn_r2", 0.0);
   Cn_dr = i->getDouble("Cn_dr");
   Cn_da = i->getDouble("Cn_da");
 
@@ -917,10 +920,14 @@ void CRRC_AirplaneSim_Larcsim::aero(TSimInputs* inputs,
     + retract_drag*gear_ext;
   
   /* scale profile CD with Reynolds number via simple power law */
-  // 045 perf #7: fast sqrt(U_ref/V) when Uexp_CD == -0.5 (standard Re^-0.5 law).
+  // 045 perf #7 + 047: fast-path Uexp_CD == 0.0, +0.5, and -0.5 (avoids pow() on every substep).
   if (V_rel_wind > 0.1)
   {
-    if (Uexp_CD == -0.5)
+    if (Uexp_CD == 0.0)
+      CD_scaled = CD_all;
+    else if (Uexp_CD == 0.5)
+      CD_scaled = CD_all * sqrt((double)V_rel_wind / (double)U_ref);
+    else if (Uexp_CD == -0.5)
       CD_scaled = CD_all * sqrt((double)U_ref / (double)V_rel_wind);
     else
       CD_scaled = CD_all * pow(((double)V_rel_wind / (double)U_ref), Uexp_CD);
@@ -995,6 +1002,16 @@ void CRRC_AirplaneSim_Larcsim::aero(TSimInputs* inputs,
   v_M(0) = Cl * QS * B_ref;
   v_M(1) = Cm * QS * C_ref;
   v_M(2) = Cn * QS * B_ref;
+  if (Cn_r2 != 0.0)
+  {
+    // 047 FR-002: Singularity-free dimensional quadratic yaw damping:
+    //   Cn_r2 * Rhat * |Rhat| * QS * B_ref
+    //     = Cn_r2 * (0.125 * Density * S_ref * B_ref^3) * r_rel * |r_rel|
+    // V_rel_wind^2 cancels identically so deep-stall flat spins stay bounded
+    // and non-singular even as V_rel_wind -> 0.
+    const SCALAR r_rel = v_R_omega_body(2) - v_R_omega_atmo(2);
+    v_M(2) += Cn_r2 * (0.125 * Density * S_ref * B_ref * B_ref * B_ref) * r_rel * fabs(r_rel);
+  }
 
   // Capture physics trace for first N steps (045 perf #8: gate pre-extraction on elite reeval)
   if (gTraceIsEliteReeval && gPhysicsStepCounter < MAX_TRACE_STEPS) {
