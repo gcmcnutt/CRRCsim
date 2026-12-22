@@ -74,6 +74,7 @@ EOM01::EOM01(const char* logfilename, FDMEnviroment* myEnv) : FDMBase(logfilenam
 
   // Arrays (using memset or explicit initialization)
   euler_angles_v[0] = euler_angles_v[1] = euler_angles_v[2] = 0.0;
+  eulerDirty_ = false;
   geocentric_position_v[0] = geocentric_position_v[1] = geocentric_position_v[2] = 0.0;
   geodetic_position_v[0] = geodetic_position_v[1] = geodetic_position_v[2] = 0.0;
 
@@ -81,18 +82,41 @@ EOM01::EOM01(const char* logfilename, FDMEnviroment* myEnv) : FDMBase(logfilenam
   LocalToBody = CRRCMath::Matrix33::Zero();
 }
 
+void EOM01::updateEulerIfDirty()
+{
+  if (!eulerDirty_) return;
+  Theta = asin( -1*LocalToBody(0,2) );
+
+  if( LocalToBody(0,0) == 0 )
+    Psi = 0;
+  else
+    Psi = atan2( LocalToBody(0,1), LocalToBody(0,0) );
+
+  if( LocalToBody(2,2) == 0 )
+    Phi = 0;
+  else
+    Phi = atan2( LocalToBody(1,2), LocalToBody(2,2) );
+
+  /* Resolve Psi to 0 - 359.9999 */
+  if (Psi < 0 ) Psi = Psi + 2*M_PI;
+  eulerDirty_ = false;
+}
+
 double EOM01::getPhi()
 {
+  updateEulerIfDirty();
   return(euler_angles_v[0]);
 }
 
 double EOM01::getTheta()
 {
+  updateEulerIfDirty();
   return(euler_angles_v[1]);
 }
 
 double EOM01::getPsi()
 {
+  updateEulerIfDirty();
   return(euler_angles_v[2]);
 }
 
@@ -164,6 +188,7 @@ void EOM01::ls_step_init()
   LocalToBody(2,0) = 2*(e_1*e_3 + e_0*e_2);
   LocalToBody(2,1) = 2*(e_2*e_3 - e_0*e_1);
   LocalToBody(2,2) = e_0*e_0 - e_1*e_1 - e_2*e_2 + e_3*e_3;  
+  eulerDirty_ = false;
 }
 
 
@@ -317,24 +342,9 @@ void EOM01::ls_step( SCALAR dt )
   LocalToBody(2,1) = 2*(e_2*e_3 - e_0*e_1);
   LocalToBody(2,2) = e_0*e_0 - e_1*e_1 - e_2*e_2 + e_3*e_3;
   
-/* Calculate Euler angles */
-
+/* Calculate Euler angles lazily on demand (045 perf #7 — unused in headless AUTOC) */
 #if 1
-  Theta = asin( -1*LocalToBody(0,2) );
-
-  if( LocalToBody(0,0) == 0 )
-    Psi = 0;
-  else
-    Psi = atan2( LocalToBody(0,1), LocalToBody(0,0) );
-
-  if( LocalToBody(2,2) == 0 )
-    Phi = 0;
-  else
-    Phi = atan2( LocalToBody(1,2), LocalToBody(2,2) );
-
-/* Resolve Psi to 0 - 359.9999 */
-
-  if (Psi < 0 ) Psi = Psi + 2*M_PI;
+  eulerDirty_ = true;
 
 /*  L I N E A R   P O S I T I O N S   */
 
@@ -539,6 +549,7 @@ void EOM01::ls_accel(CRRCMath::Vector3 v_F,
   // Everything is fine after reset again.
   if (fFixedHorizon)
   {
+    updateEulerIfDirty();
     v_R_omega_dot_body(0) = Controller_s(0 - Phi,   v_R_omega_body(0));
     v_R_omega_dot_body(1) = Controller_s(0 - Theta, v_R_omega_body(1));
   }

@@ -117,6 +117,7 @@ void CRRC_AirplaneSim_DisplayMode::decodePacket(char* buf)
   euler_angles_v[0] = phi;
   euler_angles_v[1] = the;
   euler_angles_v[2] = psi;
+  eulerDirty_ = false;
   
   Latitude  = lat * M_PI / 180.0;
   Longitude = lon * M_PI / 180.0;

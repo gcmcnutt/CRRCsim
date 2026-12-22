@@ -120,9 +120,9 @@ public:
 
     /**
      * Update all thermals (drift, aging, respawn).
-     * wind_vel in m/s, dt in seconds.
+     * wind_vel_ftps in ft/s (matching cfg->wind->getVelocity()), dt in seconds.
      */
-    void update(float dt, float wind_vel, float wind_dir_deg);
+    void update(float dt, float wind_vel_ftps, float wind_dir_deg);
 
     /**
      * Calculate total thermal contribution at position.

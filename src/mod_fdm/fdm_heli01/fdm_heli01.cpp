@@ -449,7 +449,7 @@ void CRRC_AirplaneSim_Heli01::gear(TSimInputs* inputs, CRRCMath::Vector3& v_F, C
                 v_P_CG_Rwy,
                 v_R_omega_body,
                 v_V_local_rel_ground,
-                Psi);
+                getPsi());
 
   v_F = wheels.getForces();
   v_M = wheels.getMoments();

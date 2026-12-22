@@ -26,10 +26,15 @@
 #include "../../SimStateHandler.h"
 #include "../../mod_fdm/fdm.h"
 #include "../../mod_fdm/eom01/eom01.h"
+#include "../../mod_cntrl/cntrl_inavfwrate/cntrl_inavfwrate.h" // 045 #9 — active ACRO effective max rates
 #include "../../mod_misc/crrc_rand.h"
+#include "../../mod_misc/ls_constants.h"     // 045 F-16 — SLUG_TO_KG, LBF_TO_N, SCF_TO_KCM
 #include "../../mod_windfield/windfield.h"
 #include "inputdev_autoc.h"
+#include "autoc/control/inav_fw_rate.h"      // 045 F-03/F-08 — IMU imperfections, INAV throttle curve
 #include "autoc/eval/scenario_meta_apply.h"  // 030 V1.5 — applyVariationScale
+#include "autoc/eval/wind_variation.h"
+#include "autoc/eval/airspeed_estimator.h"       // 043 t4 — per-scenario wind envelope
 #include "autoc/eval/specific_force.h"
 #include "autoc/eval/variation_generator.h"
 #include "autoc/util/scenario_prng.h"        // 033 — deriveClassSubSeeds
@@ -86,8 +91,36 @@ ScenarioMetadata makePerEvalMeta(const WorkerInit& init,
   meta.scenarioSequence = evalData.scenarioSequence;
   meta.bakeoffSequence = 0;
   meta.enableDeterministicLogging = evalData.isEliteReeval;
-  autoc::eval::applyVariationScale(meta, evalData.variationScale);
+  // 046-t2: When tracker shares the M1 source's wind/airspace, keep
+  // windDirectionOffset at full scale (1.0) so chase always flies in the exact
+  // same wind field as the recorded target, while chase's independent entry
+  // pose/position dither and crash penalties ramp via VariationRampStep.
+  const bool rampWind = !(init.mode == Mode::TRACKER && init.trackerChaseUseSourceWind);
+  autoc::eval::applyVariationScale(meta, evalData.variationScale, init.flightArena, rampWind);
   return meta;
+}
+
+// 045 F-03 + perf #5 + compass/yaw heading offset: apply per-scenario compass
+// heading offset (WORLD-Z NED Down LEFT-multiply) and FC board-alignment
+// misalignment (body-frame RIGHT-multiply) to the observed attitude quaternion:
+//   qObs = q_z(compassYawRad) * qTrue * qBodyFromImu
+// Uses the precomputed Global::cachedImu (rebuilt once per scenario reset).
+// Zero board misalignment + zero compass yaw is a bit-exact identity pass-through.
+gp_quat applyBoardAlignToQuat(const gp_quat& qTrue) {
+  if (Global::cachedImu.rotIsIdentity && !Global::cachedImu.hasCompassYaw) {
+    return qTrue;
+  }
+  double ow = 1.0, ox = 0.0, oy = 0.0, oz = 0.0;
+  Global::cachedImu.applyObservedAttitudeWxyz(
+      static_cast<double>(qTrue.w()),
+      static_cast<double>(qTrue.x()),
+      static_cast<double>(qTrue.y()),
+      static_cast<double>(qTrue.z()),
+      ow, ox, oy, oz);
+  return gp_quat(static_cast<gp_scalar>(ow),
+                 static_cast<gp_scalar>(ox),
+                 static_cast<gp_scalar>(oy),
+                 static_cast<gp_scalar>(oz));
 }
 
 } // namespace
@@ -96,7 +129,8 @@ ScenarioMetadata makePerEvalMeta(const WorkerInit& init,
 // 037 T001 -- 0 = unset; the real cadence is assigned in init() from the primed
 // WorkerInit.controlIntervalMsec (single source of truth). No silent default.
 unsigned long gEvalUpdateIntervalMsec = 0;   // sensor/NN cadence (set from WorkerInit)
-unsigned long gComputeLatencyMsec = COMPUTE_LATENCY_MSEC_DEFAULT;           // simulated NN compute latency (sensor→output)
+unsigned long gComputeLatencyMsec = COMPUTE_LATENCY_MSEC_DEFAULT;
+           // simulated NN compute latency (sensor→output)
 
 static bool gInDeterministicTest = false;
 
@@ -231,6 +265,10 @@ struct PendingCommand {
   gp_scalar throttle = 0;
 };
 static PendingCommand gPendingCommand;
+// 043 t6 -- the live interface, so the FDM's sub-step hook (a C shim, see the bottom of
+// this file) can reach the pending command and the cached outputs without the FDM
+// including this header. Set in the constructor; there is exactly one instance.
+static T_TX_InterfaceAUTOC* gAutocInterface = nullptr;
 
 
 #ifdef DETAILED_LOGGING
@@ -267,6 +305,7 @@ T_TX_InterfaceAUTOC::T_TX_InterfaceAUTOC()
 #endif
   workerPid = static_cast<int>(getpid());
   workerIndex = 0;
+  gAutocInterface = this;   // 043 t6 -- sub-step latency hook target
 }
 
 T_TX_InterfaceAUTOC::~T_TX_InterfaceAUTOC()
@@ -283,13 +322,6 @@ int T_TX_InterfaceAUTOC::init(SimpleXMLTransfer *config)
 #if DEBUG_TX_INTERFACE > 0
   printf("int T_TX_InterfaceAUTOC::init(SimpleXMLTransfer* config)\n");
 #endif
-  // 037 T001 -- the NN/sensor cadence (gEvalUpdateIntervalMsec) is NO LONGER
-  // read from the AUTOC_EVAL_INTERVAL_MSEC env var. It is now the single
-  // source of truth ControlIntervalMsec, set by the autoc parent (which alone
-  // has a ConfigManager) and delivered via the WorkerInit priming RPC below.
-  // Compute latency keeps its env override until 037 T024 retargets it.
-  gComputeLatencyMsec = parseIntervalFromEnv("AUTOC_COMPUTE_LATENCY_MSEC", COMPUTE_LATENCY_MSEC_DEFAULT);
-
   // Engage delay: coast time before NN outputs reach surfaces (models INAV handoff)
   {
     const char* env = std::getenv("AUTOC_ENGAGE_DELAY_MSEC");
@@ -313,6 +345,32 @@ int T_TX_InterfaceAUTOC::init(SimpleXMLTransfer *config)
   std::cerr << "[AUTOC] crrcsim worker primed mode=" << modeToString(init_.mode)
             << " sourceList=" << init_.sourceList.size() << " scenarios"
             << std::endl;
+
+  // 045 latency/jitter/gyro-bias/compass-yaw priming + perf #1 worker scoring params.
+  // WorkerInit.computeLatencyMsec is the configured mean; AUTOC_COMPUTE_LATENCY_MSEC
+  // env var still overrides it if explicitly set.
+  {
+    const unsigned long initLatency = (init_.computeLatencyMsec > 0)
+        ? static_cast<unsigned long>(init_.computeLatencyMsec)
+        : COMPUTE_LATENCY_MSEC_DEFAULT;
+    gComputeLatencyMsec = parseIntervalFromEnv("AUTOC_COMPUTE_LATENCY_MSEC", initLatency);
+    if (!std::isfinite(init_.inavRcExpo) || init_.inavRcExpo < 0.0 || init_.inavRcExpo > 100.0) {
+      std::cerr << "[AUTOC] FATAL: WorkerInit.inavRcExpo=" << init_.inavRcExpo
+                << " out of valid INAV range [0, 100]." << std::endl;
+      std::exit(1);
+    }
+    scoringParams_ = ScoringParams::fromWorkerInit(init_);
+    std::cerr << "[AUTOC] simNoise: computeLatencyMsec=" << gComputeLatencyMsec
+              << " (WorkerInit=" << init_.computeLatencyMsec << ")"
+              << " jitterSigmaMsec=" << init_.computeLatencyJitterSigmaMsec
+              << " gyroBiasSigmaDps=" << init_.craftGyroBiasSigmaDps
+              << " compassYawSigmaDeg=" << init_.craftCompassYawSigmaDeg
+              << " inavRcExpo=" << init_.inavRcExpo
+              << std::endl;
+    // If aircraft/FDM is already loaded, immediately validate XML rcExpo parity;
+    // otherwise refreshFdmCache() validates on first FDM bind after loadAirplane().
+    refreshFdmCache();
+  }
 
   // 037 T001 -- take the control cadence from the primed WorkerInit. The autoc
   // parent already validated it (> 0 and == SIM_TIME_STEP_MSEC at .ini load).
@@ -476,27 +534,39 @@ void T_TX_InterfaceAUTOC::getInputData(TSimInputs *inputs)
       priorPathSelector = -1;
       pathSelector = 0;
       gPendingCommand = PendingCommand{};
-      evalResults.tickList.clear();
-      evalResults.crashReasonList.clear();
+      activePath_ = &init_.pathList.at(pathSelector);
 
-      // Paths stay at canonical origin (Z=0). Aircraft position stored as virtual
-      // (raw - pathOriginOffset). Origin offset captured at FDM reset per path.
-      evalResults.pathList = init_.pathList;  // 030 V1.5 — copy from cached library
-      path = evalResults.pathList.at(pathSelector);
-      evalResults.gp = evalData.gp;
-      evalResults.gpHash = evalData.gpHash;
-      if (evalResults.gpHash == 0 && !evalResults.gp.empty()) {
-        evalResults.gpHash = hashByteVector(evalResults.gp);
+      if (evalData.liteResults) {
+        // 045 perf #1: lite mode skips copying giant pathList/gp/tick vectors
+        // and computes ScenarioScore in-worker via computeSingleScenarioScore.
+        evalResultsLite_.clear();
+        evalResultsLite_.scenarioScores.reserve(init_.pathList.size());
+        evalResultsLite_.gpHash = evalData.gpHash;
+        evalResultsLite_.workerId = workerIndex;
+        evalResultsLite_.workerPid = workerPid;
+        evalResultsLite_.workerEvalCounter = evalCounter;
+      } else {
+        evalResults.tickList.clear();
+        evalResults.crashReasonList.clear();
+
+        // Paths stay at canonical origin (Z=0). Aircraft position stored as virtual
+        // (raw - pathOriginOffset). Origin offset captured at FDM reset per path.
+        evalResults.pathList = init_.pathList;  // 030 V1.5 — copy from cached library
+        evalResults.gp = evalData.gp;
+        evalResults.gpHash = evalData.gpHash;
+        if (evalResults.gpHash == 0 && !evalResults.gp.empty()) {
+          evalResults.gpHash = hashByteVector(evalResults.gp);
+        }
+        // First per-eval meta (scenario 0) for the EvalResults summary slot.
+        evalResults.scenario = makePerEvalMeta(init_, evalData, 0);
+        evalResults.scenarioList.clear();
+        evalResults.scenarioList.reserve(init_.pathList.size());
+        evalResults.debugSamples.clear();
+        evalResults.physicsTrace.clear();
+        evalResults.workerId = workerIndex;
+        evalResults.workerPid = workerPid;
+        evalResults.workerEvalCounter = evalCounter;
       }
-      // First per-eval meta (scenario 0) for the EvalResults summary slot.
-      evalResults.scenario = makePerEvalMeta(init_, evalData, 0);
-      evalResults.scenarioList.clear();
-      evalResults.scenarioList.reserve(init_.pathList.size());
-      evalResults.debugSamples.clear();
-      evalResults.physicsTrace.clear();
-      evalResults.workerId = workerIndex;
-      evalResults.workerPid = workerPid;
-      evalResults.workerEvalCounter = evalCounter;
 
 #ifdef DETAILED_LOGGING
       {
@@ -553,27 +623,29 @@ void T_TX_InterfaceAUTOC::getInputData(TSimInputs *inputs)
       Global::entrySpeedFactor = activeScenario.entrySpeedFactor;
       Global::windDirectionOffset = activeScenario.windDirectionOffset;
 
-      // 030 V1.5 (2026-05-09 chase-init-geometry fix) — tracker mode places
-      // chase 1.5 × trail_distance NORTH of source[0]=origin so chase starts
-      // 0.5 × trail_distance BEHIND trail-rabbit on the safe-cone side.
-      //
-      // Sign convention NOTE: crrcsim/src/crrc_main.cpp:258 does
-      // `posX += -Global::entryNorthOffset` — so positive entryNorthOffset
-      // moves chase SOUTH (-X), not north as the header comment claims.
-      // To bias chase NORTH (+X), we pass a NEGATIVE value into the global.
-      // The same sign-flip applies to per-scenario entryNorthOffset variations
-      // (when re-enabled via EntryPositionRadiusSigma > 0); the autoc-side
-      // variation pipeline preserves the convention upstream so we just
-      // pass through scenario value + our north-bias under the same sign.
-      const gp_scalar trackerInitBiasNorth_m = (init_.mode == Mode::TRACKER)
-          ? -static_cast<gp_scalar>(1.5) * init_.trailDistance
-          : static_cast<gp_scalar>(0.0);
-
-      // Entry position offsets (see specs/005-entry-fitness-ramp)
-      // Scenario offsets are NED meters; CRRCSim operates in feet
-      Global::entryNorthOffset = (activeScenario.entryNorthOffset + trackerInitBiasNorth_m) / FEET_TO_METERS;
-      Global::entryEastOffset = activeScenario.entryEastOffset / FEET_TO_METERS;
-      Global::entryAltOffset = activeScenario.entryAltOffset / FEET_TO_METERS;
+      // 046 FR-005b — Target-anchored, arena-clamped chase spawn in tracker mode:
+      // anchor `1.5 × effectiveTrail_m` behind `source[0]` along target's initial
+      // velocity direction + chase's independent entry dither, clamped inside safe
+      // arena bounds. Pathgen mode keeps direct virtual-origin entry offsets.
+      if (init_.mode == Mode::TRACKER && !init_.sourceList.empty()) {
+        const gp_scalar effectiveTrail_m =
+            init_.trailDistance + static_cast<gp_scalar>(std::max(0.0, -init_.fitGoalAlong));
+        const size_t srcIdx = static_cast<size_t>(pathSelector) % init_.sourceList.size();
+        const auto& source = init_.sourceList.at(srcIdx);
+        const gp_vec3 tgtPos0 = source.samples.empty() ? gp_vec3::Zero() : source.samples.front().position;
+        const gp_vec3 tgtVel0 = source.samples.empty() ? gp_vec3::Zero() : source.samples.front().velocity;
+        const auto spawn = autoc::eval::computeTrackerChaseSpawnOffsets(
+            tgtPos0, tgtVel0, effectiveTrail_m,
+            activeScenario.entryNorthOffset, activeScenario.entryEastOffset, activeScenario.entryAltOffset,
+            init_.flightArena);
+        Global::entryNorthOffset = spawn.north_m / FEET_TO_METERS;
+        Global::entryEastOffset  = spawn.east_m  / FEET_TO_METERS;
+        Global::entryAltOffset   = spawn.alt_m   / FEET_TO_METERS;
+      } else {
+        Global::entryNorthOffset = activeScenario.entryNorthOffset / FEET_TO_METERS;
+        Global::entryEastOffset  = activeScenario.entryEastOffset  / FEET_TO_METERS;
+        Global::entryAltOffset   = activeScenario.entryAltOffset   / FEET_TO_METERS;
+      }
 
       // 034 US4 — craft variation parameters from ScenarioMetadata. These
       // arrive in this metadata block AFTER autoc-side applyVariationScale
@@ -600,6 +672,27 @@ void T_TX_InterfaceAUTOC::getInputData(TSimInputs *inputs)
       // dead-time); consumed by the fdm_larcsim latch when
       // Global::servoModelEnabled.
       Global::servoPwmPhase      = static_cast<double>(activeScenario.craftServoPwmPhase);
+      // 043 US5 -- pitch damping (absolute Cm_q, consumed in fdm_larcsim) + IMU
+      // imperfection axes (consumed in the NN observation path). NOT ramped
+      // (FR-055), so these are the full-magnitude draws.
+      Global::craftCmQ             = static_cast<double>(activeScenario.craftCmQ);
+      // 044 FR-006 -- roll damping (absolute Cl_p; fdm_larcsim scales Cl_da with it).
+      Global::craftClP             = static_cast<double>(activeScenario.craftClP);
+      // 044 FR-008 -- FC sensor filters start fresh each scenario; the first
+      // sample seeds them (no transient, no memory of the previous scenario).
+      if (fcSensors_) fcSensors_->reset();
+      Global::craftImuMisalignRoll  = static_cast<double>(activeScenario.craftImuMisalignRoll);
+      Global::craftImuMisalignPitch = static_cast<double>(activeScenario.craftImuMisalignPitch);
+      Global::craftImuMisalignYaw   = static_cast<double>(activeScenario.craftImuMisalignYaw);
+      Global::craftGyroScaleX      = static_cast<double>(activeScenario.craftGyroScaleX);
+      Global::craftGyroScaleY      = static_cast<double>(activeScenario.craftGyroScaleY);
+      Global::craftGyroScaleZ      = static_cast<double>(activeScenario.craftGyroScaleZ);
+      Global::craftAccelScaleX     = static_cast<double>(activeScenario.craftAccelScaleX);
+      Global::craftAccelScaleY     = static_cast<double>(activeScenario.craftAccelScaleY);
+      Global::craftAccelScaleZ     = static_cast<double>(activeScenario.craftAccelScaleZ);
+      Global::craftAccelBiasX      = static_cast<double>(activeScenario.craftAccelBiasX);
+      Global::craftAccelBiasY      = static_cast<double>(activeScenario.craftAccelBiasY);
+      Global::craftAccelBiasZ      = static_cast<double>(activeScenario.craftAccelBiasZ);
 
 #ifdef DETAILED_LOGGING
       std::cerr << "VARIATIONS1: heading=" << (Global::entryHeadingOffset * 180.0/M_PI)
@@ -608,8 +701,8 @@ void T_TX_InterfaceAUTOC::getInputData(TSimInputs *inputs)
                 << "° speed=" << Global::entrySpeedFactor
                 << "x wind=" << (Global::windDirectionOffset * 180.0/M_PI) << "°"
                 << " posN=" << Global::entryNorthOffset
-                << "m posE=" << Global::entryEastOffset
-                << "m alt=" << Global::entryAltOffset << "m" << std::endl;
+                << "ft posE=" << Global::entryEastOffset
+                << "ft alt=" << Global::entryAltOffset << "ft" << std::endl;
 #endif
 
       // 033 cleanup — derive wind-class seed for CRRC_Random from
@@ -629,12 +722,80 @@ void T_TX_InterfaceAUTOC::getInputData(TSimInputs *inputs)
       static constexpr uint32_t kDisabledWindSeed = 0xC0FFEEu;
       const auto subseeds =
           autoc::util::deriveClassSubSeeds(activeScenario.scenarioSeed);
-      autoc::util::ClassPRNG windPRNG(subseeds.wind);
+
+      // 045 simNoise parity upgrade — seed independent per-scenario noise stream
+      // (slot 5) and draw frozen-order per-scenario gyro zero-rate bias (3x) +
+      // world-Z compass/yaw heading offset (1x) BEFORE per-tick latency jitter.
+      simNoisePRNG_ = autoc::util::ClassPRNG(subseeds.simNoise);
+      {
+        const double gyroBiasSigmaRadS = init_.craftGyroBiasSigmaDps * (M_PI / 180.0);
+        Global::craftGyroBiasRadSX = simNoisePRNG_.nextGaussian(gyroBiasSigmaRadS);
+        Global::craftGyroBiasRadSY = simNoisePRNG_.nextGaussian(gyroBiasSigmaRadS);
+        Global::craftGyroBiasRadSZ = simNoisePRNG_.nextGaussian(gyroBiasSigmaRadS);
+        const double compassYawSigmaRad = init_.craftCompassYawSigmaDeg * (M_PI / 180.0);
+        Global::craftCompassYawRad = simNoisePRNG_.nextGaussian(compassYawSigmaRad);
+        Global::rebuildCachedImu();
+      }
+
+      // 046 FR-005b — Shared-wind airspace in tracker mode: pull subseeds.wind
+      // from sourceList[srcIdx].variation.scenarioSeed while keeping chase's own
+      // activeScenario.scenarioSeed for independent simNoise/entry/craft/hull draws.
+      uint32_t windSubSeed = subseeds.wind;
+      if (init_.mode == Mode::TRACKER && init_.trackerChaseUseSourceWind && !init_.sourceList.empty()) {
+        const size_t srcIdx = static_cast<size_t>(pathSelector) % init_.sourceList.size();
+        windSubSeed = autoc::util::deriveClassSubSeeds(
+            init_.sourceList.at(srcIdx).variation.scenarioSeed).wind;
+      }
+      autoc::util::ClassPRNG windPRNG(windSubSeed);
       const uint32_t drawnWindSeed = windPRNG.next();
       const uint32_t windSimSeed = init_.enableWindVariations
           ? drawnWindSeed : kDisabledWindSeed;
+
+      // 043 t4 (T087/T087a/T087b/T088) — per-scenario WIND ENVELOPE. The four
+      // draws are taken from the SAME wind-class PRNG, strictly AFTER
+      // drawnWindSeed, so the thermal/gust seed above is byte-identical to
+      // pre-t4 whether or not any envelope key is set (draw-and-discard).
+      // With every WorkerInit range at its default the realization IS the
+      // sim's base wind — that is what keeps t3's tier0 bitwise. Applied BEFORE
+      // Simulation->reset() so thermal spawn/drift, scenery wind and Dryden σ
+      // (= 0.1·V) all see the per-scenario speed through T_Wind's single global.
+      // Base values are captured once: setVelocity() is absolute, never cumulative.
+      {
+        static bool   windBaseCaptured = false;
+        static double windBaseFtps = 0.0;   // T_Wind stores ft/s with no conversion
+        static double windBaseTurb = 1.0;
+        if (!windBaseCaptured) {
+          windBaseFtps = cfg->wind->getVelocity();
+          windBaseTurb = cfg->wind->getTurbulence();
+          windBaseCaptured = true;
+        }
+        const auto draws = autoc::eval::drawWindVariation(windPRNG);
+        // 046-t2: pin wind envelope realization at 1.0 when tracker shares M1
+        // source wind so speed/turb/gust/thermals match M1 identically from Gen 1.
+        const bool pinFullWind =
+            (init_.mode == Mode::TRACKER && init_.trackerChaseUseSourceWind);
+        const auto wr = autoc::eval::realizeWindVariation(
+            init_.windVariation, draws,
+            windBaseFtps * FEET_TO_METERS, windBaseTurb,
+            autoc::eval::effectiveWindRampScale(
+                static_cast<double>(evalData.variationScale), pinFullWind),
+            init_.enableWindVariations);
+        cfg->wind->setVelocity(wr.windSpeedMps / FEET_TO_METERS);
+        cfg->wind->setTurbulence(wr.turbIntensity);
+        Global::gustLengthScale       = wr.gustLengthScale;
+        Global::thermalStrengthScale  = wr.thermalStrengthScale;
+        Global::thermalCountMaxTarget = wr.thermalCountMaxTarget;
+        Global::thermalCountRamp      = wr.rampScale;
+      }
+
       Global::Simulation->reset(windSimSeed);
       simCrashed = false;
+      windSnapshotCaptured_ = false;
+      windSnapshotNed_ = gp_vec3::Zero();
+      {
+        std::mt19937 windEstRng(subseeds.simNoise ^ 0x57494E44u);
+        windSnapshotErrorNed_ = autoc::eval::drawWindSnapshotErrorNed(windEstRng);
+      }
       lastUpdateTimeMsec = 0;
       pathIndex = 0;
       rabbitOdometer = 0.0f;
@@ -699,11 +860,13 @@ void T_TX_InterfaceAUTOC::getInputData(TSimInputs *inputs)
 #endif
 
       // Record initial aircraft state at time 0 to match path start
+      const std::vector<Path>& path = *activePath_;
       gp_vec3 initialPos{static_cast<gp_scalar>(Global::aircraft->getPos()(0) * FEET_TO_METERS),
                                 static_cast<gp_scalar>(Global::aircraft->getPos()(1) * FEET_TO_METERS),
                                 static_cast<gp_scalar>(Global::aircraft->getPos()(2) * FEET_TO_METERS)};
 
-      EOM01* eom01 = dynamic_cast<EOM01*>(Global::aircraft->getFDM());
+      refreshFdmCache();
+      EOM01* eom01 = cachedEom01_;
       gp_quat initialQuat;
       if (eom01) {
         initialQuat = gp_quat(eom01->getQuatW(), eom01->getQuatX(), eom01->getQuatY(), eom01->getQuatZ());
@@ -728,8 +891,14 @@ void T_TX_InterfaceAUTOC::getInputData(TSimInputs *inputs)
 
       // Virtual initial position = entry-variation deviation from canonical start.
       // Without variations: (0,0,0). With variations: (entryNorth, entryEast, entryAlt).
+      // 046 FR-005b — unified FC/IMU attitude observation across M1 and M2:
+      // aircraftState carries q_obs = applyBoardAlignToQuat(q_true) in BOTH modes
+      // so gyro, accel, and attitude share one FC frame (and CraftCompassYawSigmaDeg
+      // is live in M2). True airframe initialQuat is passed explicitly to
+      // trackerHelper_ for wing-mounted camera projection.
+      const gp_quat observedInitialQuat = applyBoardAlignToQuat(initialQuat);
       gp_vec3 virtualInitialPos = initialPos - pathOriginOffset;
-      AircraftState initialState{0, initialSpeed, initialVel, initialQuat, virtualInitialPos,
+      AircraftState initialState{0, initialSpeed, initialVel, observedInitialQuat, virtualInitialPos,
                                  static_cast<gp_scalar>(0.0f), static_cast<gp_scalar>(0.0f), static_cast<gp_scalar>(0.0f), 0};
       initialState.setRabbitPosition(path[0].start);
       initialState.setRabbitSpeed(crrcsimRabbitSpeed);
@@ -770,7 +939,8 @@ void T_TX_InterfaceAUTOC::getInputData(TSimInputs *inputs)
         const auto& source = init_.sourceList.at(srcIdx);
         if (!source.samples.empty()) {
           trackerHelper_.initScenario(source, activeScenario, init_,
-                                      aircraftState, *nnController_);
+                                      aircraftState, initialQuat, *nnController_,
+                                      evalData.liteResults);
         }
       }
 
@@ -783,7 +953,8 @@ void T_TX_InterfaceAUTOC::getInputData(TSimInputs *inputs)
       envelopeSecsSteps_.push_back(0.0f);
       stepScorePrevTangent_ = gp_vec3::UnitX();
       envelope_.reset();
-      if (debugSamplesCurrentPath.empty()) {
+      // 045 perf #8: only populate debugSamples for elite reeval
+      if (evalData.isEliteReeval && debugSamplesCurrentPath.empty()) {
         DebugSample sample;
         sample.pathIndex = pathSelector;
         sample.stepIndex = 0;
@@ -807,12 +978,12 @@ void T_TX_InterfaceAUTOC::getInputData(TSimInputs *inputs)
         sample.elevatorSim = static_cast<gp_scalar>(0.0f);
         sample.aileronSim = static_cast<gp_scalar>(0.0f);
         sample.throttleSim = static_cast<gp_scalar>(0.0f);
-        sample.massKg = static_cast<gp_scalar>(eom01 ? eom01->getMass() : 0.0f);
-        sample.density = static_cast<gp_scalar>(eom01 ? eom01->getDensity() : 0.0f);
-        sample.gravity = static_cast<gp_scalar>(eom01 ? eom01->getGravity() : 0.0f);
+        sample.massKg = static_cast<gp_scalar>(eom01 ? eom01->getMass() * SLUG_TO_KG : 0.0f);
+        sample.density = static_cast<gp_scalar>(eom01 ? eom01->getDensity() * SCF_TO_KCM : 0.0f);
+        sample.gravity = static_cast<gp_scalar>(eom01 ? eom01->getGravity() * FEET_TO_METERS : 0.0f);
         sample.alpha = static_cast<gp_scalar>(eom01 ? eom01->getAlpha() : 0.0f);
         sample.beta = static_cast<gp_scalar>(eom01 ? eom01->getBeta() : 0.0f);
-        sample.vRelWind = static_cast<gp_scalar>(eom01 ? eom01->getVRelWind() : 0.0f);
+        sample.vRelWind = static_cast<gp_scalar>(eom01 ? eom01->getVRelWind() * FEET_TO_METERS : 0.0f);
         if (eom01) {
           CRRCMath::Vector3 vLocal = eom01->getVLocal();
           sample.vLocal = gp_vec3{
@@ -848,7 +1019,7 @@ void T_TX_InterfaceAUTOC::getInputData(TSimInputs *inputs)
         }
         sample.latDotPast = static_cast<gp_scalar>(eom01 ? eom01->getLatDotPast() : 0.0f);
         sample.lonDotPast = static_cast<gp_scalar>(eom01 ? eom01->getLonDotPast() : 0.0f);
-        sample.radiusDotPast = static_cast<gp_scalar>(eom01 ? eom01->getRadiusDotPast() : 0.0f);
+        sample.radiusDotPast = static_cast<gp_scalar>(eom01 ? eom01->getRadiusDotPast() * FEET_TO_METERS : 0.0f);
         sample.rngState16 = CRRC_Random::getState16();
         sample.rngState32 = CRRC_Random::getState32();
         debugSamplesCurrentPath.push_back(sample);
@@ -857,8 +1028,8 @@ void T_TX_InterfaceAUTOC::getInputData(TSimInputs *inputs)
       // Increment evaluation counter BEFORE any logging (needed for warmup check)
       evalCounter++;
 
-      // reset commands to default
-      inputs->pitch = pitchCommand = 0;
+      // reset commands to default (045 F-17: inputs->elevator, not prop inputs->pitch)
+      inputs->elevator = pitchCommand = 0;
       inputs->aileron = rollCommand = 0;
       inputs->throttle = throttleCommand = 0;
       return;
@@ -884,10 +1055,12 @@ void T_TX_InterfaceAUTOC::getInputData(TSimInputs *inputs)
     }
 
     // Access native quaternion from EOM01 FDM instead of reconstructing from Euler angles
+    const std::vector<Path>& path = *activePath_;
     gp_quat q;
 
-    // Try to cast to EOM01 to access native quaternion components
-    EOM01* eom01 = dynamic_cast<EOM01*>(Global::aircraft->getFDM());
+    // 045 perf #8: use cached EOM01* pointer instead of per-tick dynamic_cast
+    refreshFdmCache();
+    EOM01* eom01 = cachedEom01_;
     if (eom01) {
       // Use native quaternion components from EOM01 (w, x, y, z format)
       q = gp_quat(eom01->getQuatW(), eom01->getQuatX(), eom01->getQuatY(), eom01->getQuatZ());
@@ -926,22 +1099,15 @@ void T_TX_InterfaceAUTOC::getInputData(TSimInputs *inputs)
       }
     }
 
-    // Update sim state in AircraftState in-place to preserve temporal history
-    aircraftState.setThisPathIndex(pathIndex);
-    aircraftState.setRelVel(v);
-    aircraftState.setVelocity(velocity_vector);
-    aircraftState.setOrientation(q);
-    aircraftState.setPosition(p - pathOriginOffset);  // store virtual position
-    // NN controller reads previous commands as feedback inputs — preserve them.
-    aircraftState.setSimTimeMsec(simTimeMsec);
     // 038 P0-D-3: record the steady wind (local airmass, NED, m/s) the FDM
-    // applied this tick, so realized gusty wind is auditable in the dmp
-    // (previously never set → zeros). getLastLocalAirmass() is NED ft/s;
-    // convert to m/s exactly like velocity_vector above. eom01 is non-null here
-    // (checked at the quaternion access above).
+    // applied this tick, so realized gusty wind is auditable in the dmp.
+    // 046 Phase 5B: also read before setRelVel so tick-0 captures the frozen
+    // horizontal wind snapshot (z=0 + per-scenario residual error) used to
+    // compute all-attitude estimated airspeed for slot #50 (AIRSPEED / vel).
+    gp_vec3 windNed = gp_vec3::Zero();
     {
       CRRCMath::Vector3 windLocalFtps = eom01->getLastLocalAirmass();  // NED, ft/s
-      gp_vec3 windNed{
+      windNed = gp_vec3{
           static_cast<gp_scalar>(windLocalFtps(0) * FEET_TO_METERS),  // North
           static_cast<gp_scalar>(windLocalFtps(1) * FEET_TO_METERS),  // East
           static_cast<gp_scalar>(windLocalFtps(2) * FEET_TO_METERS)   // Down
@@ -949,18 +1115,40 @@ void T_TX_InterfaceAUTOC::getInputData(TSimInputs *inputs)
       if (isnan(windNed[0]) || isnan(windNed[1]) || isnan(windNed[2])) {
         windNed = gp_vec3::Zero();
       }
-      aircraftState.setWindVelocity(windNed);
+      if (!windSnapshotCaptured_) {
+        windSnapshotNed_ = autoc::eval::makeSimWindSnapshot(
+            windNed, windSnapshotErrorNed_, init_.enableWindVariations);
+        windSnapshotCaptured_ = true;
+      }
     }
+    const gp_scalar estAirspeed = autoc::eval::estimateAirspeedFromWindSnapshot(
+        velocity_vector, windSnapshotNed_);
+
+    // Update sim state in AircraftState in-place to preserve temporal history
+    aircraftState.setThisPathIndex(pathIndex);
+    aircraftState.setRelVel(estAirspeed);
+    aircraftState.setVelocity(velocity_vector);
+    aircraftState.setOrientation(applyBoardAlignToQuat(q));
+    aircraftState.setPosition(p - pathOriginOffset);  // store virtual position
+    // NN controller reads previous commands as feedback inputs — preserve them.
+    aircraftState.setSimTimeMsec(simTimeMsec);
+    aircraftState.setWindVelocity(windNed);
     aircraftState.setRabbitOdometer(rabbitOdometer);
     aircraftState.setRabbitSpeed(crrcsimRabbitSpeed);
 
-    // Body angular rates from FDM (rad/s, standard aerospace RHR)
+    // Body angular rates (rad/s, standard aerospace RHR) AS THE FC DELIVERS THEM:
+    // 044 FR-008 -- the 25 Hz gyro PT1 runs at the 5 ms FDM sub-step
+    // (sensorSubstep) and this 20 Hz gather READS it -- filter at the FC rate,
+    // then sample. (Filtering here, at 20 Hz, was the 2026-09-07 Nyquist failure.)
+    // Before the first sub-step of a scenario the chain is seeded from the raw
+    // sample, so the first read is the raw value, never zero.
     if (eom01) {
-      CRRCMath::Vector3 omega = eom01->getOmegaBody();
-      aircraftState.setGyroRates(gp_vec3{
-          static_cast<gp_scalar>(omega(0)),   // p (roll rate)
-          static_cast<gp_scalar>(omega(1)),   // q (pitch rate)
-          static_cast<gp_scalar>(omega(2))}); // r (yaw rate)
+      if (!fcSensors_) { fcSensors_.emplace(Global::dt); fcSensorsDtSec_ = Global::dt; }
+      if (!fcSensors_->seeded()) {
+        gp_vec3 g0, sf0;
+        if (rawImuSample(g0, sf0)) fcSensors_->step(g0, sf0);
+      }
+      aircraftState.setGyroRates(fcSensors_->gyro());
     }
 
     CrashReason crashReason = CrashReason::None;
@@ -1026,6 +1214,57 @@ void T_TX_InterfaceAUTOC::getInputData(TSimInputs *inputs)
       std::cout << "sim: " << crashReasonToString(crashReason) << " time: " << simTimeMsec << " idx: " << pathIndex << " size: " << path.size() << std::endl;
 #endif
 
+      if (evalData.liteResults) {
+        // 045 perf #1: in-worker scoring path for non-elite training evals.
+        // Builds the exact same EvalTick zip into a reusable scratch buffer,
+        // runs computeSingleScenarioScore (shared single source of truth with
+        // parent-side computeScenarioScores), and skips populating giant
+        // EvalResults tick/path/debug/physics vectors (~5000x wire cut).
+        liteScratchTicks_.clear();
+        if (aircraftStates.size() > 1) {
+          liteScratchTicks_.reserve(aircraftStates.size() - 1);
+          for (size_t k = 1; k < aircraftStates.size(); ++k) {
+            EvalTick tick(aircraftStates[k]);
+            const size_t j = k - 1;
+            if (j < trackerCameraViewSteps_.size())   tick.cameraView   = trackerCameraViewSteps_[j];
+            if (j < trackerTargetSampleSteps_.size()) tick.targetSample = trackerTargetSampleSteps_[j];
+            if (k < stepScoreSteps_.size())    tick.stepScore    = stepScoreSteps_[k];
+            if (k < envelopeSecsSteps_.size()) tick.envelopeSecs = envelopeSecsSteps_[k];
+            liteScratchTicks_.push_back(std::move(tick));
+          }
+        }
+        const int srcTickCount = (trackerActiveTick && !init_.sourceList.empty())
+            ? static_cast<int>(init_.sourceList.at(
+                  static_cast<size_t>(pathSelector) % init_.sourceList.size()).samples.size())
+            : 0;
+        ScenarioScore sc = computeSingleScenarioScore(
+            path, liteScratchTicks_, crashReason, scoringParams_, srcTickCount);
+        evalResultsLite_.scenarioScores.push_back(std::move(sc));
+        evalResultsLite_.totalTicks += liteScratchTicks_.size();
+
+        aircraftStates.clear();
+        stepScoreSteps_.clear();
+        envelopeSecsSteps_.clear();
+        trackerCameraViewSteps_.clear();
+        trackerTargetSampleSteps_.clear();
+        debugSamplesCurrentPath.clear();
+        gCurrentPhysicsTrace.clear();
+
+#ifdef DETAILED_LOGGING
+        RandGaussTrace::dumpAndClearEventLog();
+#endif
+
+        if (++pathSelector < static_cast<int>(init_.pathList.size())) {
+          activePath_ = &init_.pathList.at(pathSelector);
+        } else {
+          sendRPC(*socket_, evalResultsLite_);
+          evalDataEmpty = true;
+          evalResultsLite_.clear();
+        }
+        return true;
+      }
+
+      // Full EvalResults path (EliteReeval and EvaluateMode=1): unchanged schema.
       // save the crash state
       evalResults.crashReasonList.push_back(crashReason);
 
@@ -1065,23 +1304,6 @@ void T_TX_InterfaceAUTOC::getInputData(TSimInputs *inputs)
       stepScoreSteps_.clear();
       envelopeSecsSteps_.clear();
 
-      // 033 troubleshooting 2026-05-22 — bug fix mirror of the same fix in
-      // tools/minisim.cc: cameraViewList + targetTrajectoryList are
-      // TRACKER-MODE-ONLY per the EvalResults contract (protocol.h:359
-      // "Empty in pathgen-mode dmps"). Prior unconditional push_back of
-      // (empty in pathgen) inner vectors produced an outer-vector-non-
-      // empty dmp that the renderer (renderer.cc:400-402 dispatches on
-      // outer-vector emptiness) mis-classified as tracker mode → rabbit
-      // path render skipped. Pathgen workers leave the trackerCameraViewSteps_
-      // / trackerTargetSampleSteps_ buffers empty all along; gating the
-      // push restores the documented contract.
-      // 041 T021 — the mode gate that used to live here is gone with the lists
-      // it guarded. Its purpose was to stop pathgen runs from pushing EMPTY
-      // inner vectors, which made the outer vector non-empty and led the
-      // renderer (which dispatched on outer-vector emptiness) to mis-classify a
-      // pathgen dmp as tracker mode and skip the rabbit path. Mode is now read
-      // from whether a TICK carries a target sample, so an empty-vs-absent
-      // distinction at the scenario level no longer exists to be confused.
       trackerCameraViewSteps_.clear();
       trackerTargetSampleSteps_.clear();
       // Per-scenario telemetry counters (M7d.b). hullStrikeCount = hull
@@ -1114,9 +1336,9 @@ void T_TX_InterfaceAUTOC::getInputData(TSimInputs *inputs)
 #endif
 
       // prepare for the next path if any
-      if (++pathSelector < evalResults.pathList.size())
+      if (++pathSelector < static_cast<int>(init_.pathList.size()))
       {
-        path = evalResults.pathList.at(pathSelector);
+        activePath_ = &init_.pathList.at(pathSelector);
       }
       else
       {
@@ -1130,15 +1352,6 @@ void T_TX_InterfaceAUTOC::getInputData(TSimInputs *inputs)
         evalResults.tickList.clear();
         evalResults.crashReasonList.clear();
         evalResults.scenarioList.clear();
-        // 030 V1.5 fix (2026-05-08) — pre-existing M11.preA leak: tracker
-        // mode + dmp recording vectors were appended each eval but never
-        // cleared post-send. After N evals, this evalResults carried
-        // N-evals-worth of per-tick data — at pop=5000 / 20 workers / 294
-        // scenarios this hit ~140 GB across worker contexts on autoc before
-        // gen 1 completed. minisim already has these clears; mirror them here.
-        // 041 T021 — `tickList` is cleared above with the other per-scenario
-        // series; the camera/target clears it replaced are subsumed by it,
-        // since those samples now live inside the ticks.
         evalResults.arenaEgressCount.clear();
         evalResults.hullStrikeCount.clear();
         evalResults.debugSamples.clear();
@@ -1177,7 +1390,9 @@ void T_TX_InterfaceAUTOC::getInputData(TSimInputs *inputs)
           init_.fitStreakThreshold,
           std::max(1, static_cast<int>(init_.fitStreakRampSec /
                                        (gEvalUpdateIntervalMsec / 1000.0))),
-          1.0 /* multiplier unused: raw step score only */);
+          1.0 /* multiplier unused: raw step score only */,
+          init_.fitCoreRadius, init_.fitApexOffset, init_.fitGoalAlong,
+          init_.fitCoreAngleDeg, init_.fitStreakDecayRatio);
 
       gp_vec3 rabbitPosition = gp_vec3::Zero();
       gp_vec3 tangent = stepScorePrevTangent_;
@@ -1203,32 +1418,12 @@ void T_TX_InterfaceAUTOC::getInputData(TSimInputs *inputs)
       }
 
       float stepScore = 0.0f;
-      gp_vec3 scoreGradBody = gp_vec3::Zero();
       if (haveGeometry) {
         const gp_vec3 offset = aircraftState.getPosition() - rabbitPosition;
         const double along = offset.dot(tangent);
         const double lateralDist = (offset - along * tangent).norm();
         const auto terms = scorer.decomposeStepScore(along, lateralDist);
         stepScore = static_cast<float>(terms.score);
-
-        // 041 P2-2 (FR-039) — SCORE_GRAD_*: the improvement direction, from the
-        // SAME geometry and the SAME FitnessComputer instance that just
-        // produced the score. Computed here rather than in the gather for the
-        // producer/copier reason that governs every other new slot, and
-        // computed from `terms`' own inputs so the two can never describe
-        // different ticks.
-        //
-        // Weighted by the streak multiplier the tick would earn, because the
-        // gradient's DECISION value scales with how much reward is at stake:
-        // the same 0.1/m uphill matters five times more mid-streak than cold.
-        //
-        // ⚠️ `scorer` is constructed with multiplier 1.0 (raw step score only)
-        // and its streak state is not advanced here, so the multiplier is taken
-        // from the envelope accumulator that IS advanced below — one streak
-        // counter for the tick, not two.
-        const gp_vec3 gradWorld = scorer.scoreGradientWorld(offset, tangent);
-        // world → body, the same convention as inwardBodyDirection.
-        scoreGradBody = aircraftState.getOrientation().inverse() * gradWorld;
       }
 
       // The envelope accumulator. Mechanics are shared with M2
@@ -1236,46 +1431,19 @@ void T_TX_InterfaceAUTOC::getInputData(TSimInputs *inputs)
       // milliseconds so a cadence change re-derives rather than silently
       // rescales, LINEAR normalization against FitStreakRampSec.
       envelope_.advance(stepScore >= static_cast<float>(init_.fitStreakThreshold),
-                        static_cast<double>(gEvalUpdateIntervalMsec));
+                        static_cast<double>(gEvalUpdateIntervalMsec),
+                        init_.fitStreakRampSec,
+                        init_.fitStreakDecayRatio);
       const float envelopeSecs =
           static_cast<float>(envelope_.normalizedSecs(init_.fitStreakRampSec));
 
-      // 041 P2-2 — the streak multiplier this tick earns, from the SAME
-      // accumulator, using the SAME ramp the objective uses
-      // (FitnessComputer::applyStreak: 1 + (max−1)·count/stepsToMax, and
-      // envelopeSecs is already count/stepsToMax normalized and clamped).
-      // Derived from the one accumulator rather than a second streak counter —
-      // two counters that agree today is exactly the shape T036 was about.
-      const double scoreGradMultiplier =
-          1.0 + (init_.fitStreakMultiplierMax - 1.0) * static_cast<double>(envelopeSecs);
-
-      // M1 only. In tracker mode the flag is NOT the step score — it is the
-      // direct-perception estimate, produced inside trackerHelper_.tick() from
-      // what the camera actually returned (T038). Writing the exact geometric
-      // answer here would hand M2 an oracle it has no way to compute in the
-      // air, which is the whole distinction the two tasks exist to preserve.
-      //
-      // ⚠️ 041 P2-2: IN_ENVELOPE and ENVELOPE_SECS are no longer NN INPUTS —
-      // ablation showed zeroing IN_ENVELOPE *improves* path-5 score by 0.3% and
-      // ENVELOPE_SECS costs 0.2%, both inside noise, for two slots. The state
-      // below is still carried and still RECORDED: M2's perception estimator is
-      // built on the same accumulator, and the envelope trace is what the
-      // tracking metrics are read from.
       if (init_.mode != Mode::TRACKER) {
         aircraftState.setInEnvelope(envelope_.in_envelope);
         aircraftState.setEnvelopeSecs(static_cast<gp_scalar>(envelopeSecs));
       }
 
-      // 041 P2-2 — the score gradient, M1's exact closed form. Zero when there
-      // is no geometry this tick, which is the honest answer: no target, no
-      // uphill direction.
-      aircraftState.setScoreGradBody(
-          scoreGradBody * static_cast<gp_scalar>(scoreGradMultiplier));
-
-      // 041 P2-2 — Es and the boundary closure rate, mode-agnostic, both
-      // gathers copy them. Written from the SAME `init_.flightArena` the gather
-      // reads and the termination check enforces, so the energy datum and the
-      // containment floor cannot be two different heights.
+      // 041 P2-2 — Es (unscaled diagnostic) + boundary closure rate.
+      // (046 Layout v5 retired SCORE_GRAD_*.)
       autoc::eval::writeCraftObservations(aircraftState, init_.flightArena);
 
       // Body-frame SPECIFIC FORCE (T039) — mode-agnostic, both gathers copy it.
@@ -1288,14 +1456,9 @@ void T_TX_InterfaceAUTOC::getInputData(TSimInputs *inputs)
       // other makes the result unit-free, so no ft→m conversion happens here
       // and none can be forgotten.
       if (init_.enableAccelInputs != 0 && eom01) {
-        CRRCMath::Vector3 aLocal = eom01->getAccel();
-        const gp_vec3 accWorld(static_cast<gp_scalar>(aLocal(0)),
-                               static_cast<gp_scalar>(aLocal(1)),
-                               static_cast<gp_scalar>(aLocal(2)));
-        const auto sf = autoc::eval::bodySpecificForce(
-            accWorld, aircraftState.getOrientation(),
-            static_cast<gp_scalar>(eom01->getGravity()));
-        aircraftState.setSpecificForceG(sf.g_units);
+        // 044 FR-008 -- the FC's 15 Hz accel biquad (~15 ms group delay) runs at
+        // the sub-step with the gyro filter; this gather reads it (seeded above).
+        aircraftState.setSpecificForceG(fcSensors_->accel());
       }
 
       // ⚠️ Recording is UNCONDITIONAL — the ablation gates above suppress the
@@ -1316,7 +1479,7 @@ void T_TX_InterfaceAUTOC::getInputData(TSimInputs *inputs)
     if (init_.mode == Mode::TRACKER) {
       if (nnController_) {
         CrashReason trackerCrash =
-            trackerHelper_.tick(aircraftState, *nnController_, init_,
+            trackerHelper_.tick(aircraftState, q, *nnController_, init_,
                                 evalData.pCrashThisGen);
         if (trackerCrash != CrashReason::None && crashReason == CrashReason::None) {
           crashReason = trackerCrash;
@@ -1348,7 +1511,8 @@ void T_TX_InterfaceAUTOC::getInputData(TSimInputs *inputs)
 
         gp_vec3 dir = computeTargetDir(target_local, distance, tangent_body);
         aircraftState.setRabbitPosition(targetPos);
-        aircraftState.recordErrorHistory(dir, distance, simTimeMsec);
+        aircraftState.recordErrorHistory(dir, distance, simTimeMsec,
+                                         aircraftState.craftSampleNow());  // 044 FR-002
       }
 
       // Evaluate pathgen NN controller. Use the per-span member
@@ -1371,7 +1535,8 @@ void T_TX_InterfaceAUTOC::getInputData(TSimInputs *inputs)
     // matching minisim's stepOnce-then-push pattern). Pre-fix: tracker
     // egress was silently ignored, chase craft flew unbounded.
     if (finalizeScenarioOnCrash()) return;
-    if (debugSamplesCurrentPath.size() < DEBUG_SAMPLE_LIMIT) {
+    // 045 perf #8: only populate debugSamples for elite reeval
+    if (evalData.isEliteReeval && debugSamplesCurrentPath.size() < DEBUG_SAMPLE_LIMIT) {
       DebugSample sample;
       sample.pathIndex = pathSelector;
       sample.stepIndex = static_cast<int>(aircraftStates.size() - 1);
@@ -1427,12 +1592,12 @@ void T_TX_InterfaceAUTOC::getInputData(TSimInputs *inputs)
             static_cast<gp_scalar>(windBodyFdm(0) * FEET_TO_METERS),
             static_cast<gp_scalar>(windBodyFdm(1) * FEET_TO_METERS),
             static_cast<gp_scalar>(windBodyFdm(2) * FEET_TO_METERS)};
-        sample.massKg = static_cast<gp_scalar>(eom01->getMass());
-        sample.density = static_cast<gp_scalar>(eom01->getDensity());
-        sample.gravity = static_cast<gp_scalar>(eom01->getGravity());
+        sample.massKg = static_cast<gp_scalar>(eom01->getMass() * SLUG_TO_KG);
+        sample.density = static_cast<gp_scalar>(eom01->getDensity() * SCF_TO_KCM);
+        sample.gravity = static_cast<gp_scalar>(eom01->getGravity() * FEET_TO_METERS);
         sample.alpha = static_cast<gp_scalar>(eom01->getAlpha());
         sample.beta = static_cast<gp_scalar>(eom01->getBeta());
-        sample.vRelWind = static_cast<gp_scalar>(eom01->getVRelWind());
+        sample.vRelWind = static_cast<gp_scalar>(eom01->getVRelWind() * FEET_TO_METERS);
         CRRCMath::Vector3 vLocal = eom01->getVLocal();
         sample.vLocal = gp_vec3{
             static_cast<gp_scalar>(vLocal(0) * FEET_TO_METERS),
@@ -1468,17 +1633,18 @@ void T_TX_InterfaceAUTOC::getInputData(TSimInputs *inputs)
             static_cast<gp_scalar>(gustBody(2) * FEET_TO_METERS)};
         CRRCMath::Vector3 forceBody = eom01->getLastForceBody();
         sample.forceBody = gp_vec3{
-            static_cast<gp_scalar>(forceBody(0) * FEET_TO_METERS),
-            static_cast<gp_scalar>(forceBody(1) * FEET_TO_METERS),
-            static_cast<gp_scalar>(forceBody(2) * FEET_TO_METERS)};
+            static_cast<gp_scalar>(forceBody(0) * LBF_TO_N),
+            static_cast<gp_scalar>(forceBody(1) * LBF_TO_N),
+            static_cast<gp_scalar>(forceBody(2) * LBF_TO_N)};
         CRRCMath::Vector3 momentBody = eom01->getLastMomentBody();
+        constexpr double LBFFT_TO_NM = LBF_TO_N * FEET_TO_METERS;
         sample.momentBody = gp_vec3{
-            static_cast<gp_scalar>(momentBody(0)),
-            static_cast<gp_scalar>(momentBody(1)),
-            static_cast<gp_scalar>(momentBody(2))};
+            static_cast<gp_scalar>(momentBody(0) * LBFFT_TO_NM),
+            static_cast<gp_scalar>(momentBody(1) * LBFFT_TO_NM),
+            static_cast<gp_scalar>(momentBody(2) * LBFFT_TO_NM)};
         sample.latDotPast = static_cast<gp_scalar>(eom01->getLatDotPast());
         sample.lonDotPast = static_cast<gp_scalar>(eom01->getLonDotPast());
-        sample.radiusDotPast = static_cast<gp_scalar>(eom01->getRadiusDotPast());
+        sample.radiusDotPast = static_cast<gp_scalar>(eom01->getRadiusDotPast() * FEET_TO_METERS);
       } else {
         sample.acceleration = gp_vec3::Zero();
         sample.accelPast = gp_vec3::Zero();
@@ -1520,7 +1686,7 @@ void T_TX_InterfaceAUTOC::getInputData(TSimInputs *inputs)
       // command-honest (NN output), unchanged from pre-037.
       sample.elevatorSim = static_cast<gp_scalar>(-pitchCommand / 2.0);
       sample.aileronSim = static_cast<gp_scalar>(rollCommand / 2.0);
-      sample.throttleSim = static_cast<gp_scalar>(throttleCommand / 2.0 + 0.5);
+      sample.throttleSim = static_cast<gp_scalar>(autoc::control::inavThrottleCurve(throttleCommand));
       sample.rngState16 = CRRC_Random::getState16();
       sample.rngState32 = CRRC_Random::getState32();
       debugSamplesCurrentPath.push_back(sample);
@@ -1540,7 +1706,13 @@ void T_TX_InterfaceAUTOC::getInputData(TSimInputs *inputs)
       gPendingCommand.roll = aircraftState.getRollCommand();
       gPendingCommand.throttle = aircraftState.getThrottleCommand();
     }
-    gPendingCommand.readyTimeMsec = simTimeMsec + gComputeLatencyMsec;
+    // 045 latency + jitter: per-tick draw from simNoisePRNG_, 2.5σ clamped,
+    // hard-clamped to [5, 45] ms so single-slot gPendingCommand never overwrites
+    // across 50 ms control frames, quantized to nearest 5 ms physics substep.
+    const unsigned long tickLatencyMsec =
+        autoc::control::sampleComputeLatencyMsec(
+            gComputeLatencyMsec, init_.computeLatencyJitterSigmaMsec, simNoisePRNG_);
+    gPendingCommand.readyTimeMsec = simTimeMsec + tickLatencyMsec;
     gPendingCommand.valid = true;
 
 #ifdef DETAILED_LOGGING
@@ -1569,22 +1741,22 @@ void T_TX_InterfaceAUTOC::getInputData(TSimInputs *inputs)
   // (037: pending-command apply moved to the TOP of this function — see the
   // framesPerEval=1 staging-overwrite fix comment there.)
 
-  // NN outputs are direct surface commands (unity pass-through). 026's
-  // external ACRO PID experiment went NO-GO — see
-  // specs/026-nn-temporal-state/findings.md. Only thing kept is
-  // observational diagnostic capture: rateCmd expresses what the NN
-  // output would mean as a body rate if a PID were active, rateAch is
-  // the actual body rate, FF term mirrors the unity command. P/I/integ
-  // all zero.
-  {
-    EOM01* eom01_acro = dynamic_cast<EOM01*>(Global::aircraft->getFDM());
-    if (eom01_acro && !aircraftStates.empty()) {
-      CRRCMath::Vector3 omega = eom01_acro->getOmegaBody();
-      const double maxRollRadS  = ACRO_MAX_RATE_ROLL  * M_PI / 180.0;
-      const double maxPitchRadS = ACRO_MAX_RATE_PITCH * M_PI / 180.0;
+  // Observational diagnostic capture for ACRO rate commands (045 F-16 / #9:
+  // rates sourced directly from the active Cntrl_InavFwRate controller so
+  // diagnostic logs can never silently drift from hb1_streamer.xml).
+  // 045 perf #1 + #8: skipped in liteResults mode (unused by computeSingleScenarioScore)
+  // and uses cached EOM01* / Cntrl_InavFwRate* pointers instead of dynamic_cast/scan.
+  if (!evalData.liteResults && !aircraftStates.empty()) {
+    refreshFdmCache();
+    if (cachedEom01_) {
+      CRRCMath::Vector3 omega = cachedEom01_->getOmegaBody();
+      const double maxRollRadS  = cachedRateCtrl_ ? (cachedRateCtrl_->effectiveMaxRollRateDps()  * M_PI / 180.0) : 0.0;
+      const double maxPitchRadS = cachedRateCtrl_ ? (cachedRateCtrl_->effectiveMaxPitchRateDps() * M_PI / 180.0) : 0.0;
+      const double rollExpo  = cachedRateCtrl_ ? cachedRateCtrl_->rollRcExpo()  : 0.0;
+      const double pitchExpo = cachedRateCtrl_ ? cachedRateCtrl_->pitchRcExpo() : 0.0;
       PidInternals pid;
-      pid.rateCmdP = static_cast<float>(rollCommand  * maxRollRadS);
-      pid.rateCmdQ = static_cast<float>(pitchCommand * maxPitchRadS);
+      pid.rateCmdP = static_cast<float>(autoc::control::applyInavRcExpo(rollCommand,  rollExpo)  * maxRollRadS);
+      pid.rateCmdQ = static_cast<float>(autoc::control::applyInavRcExpo(pitchCommand, pitchExpo) * maxPitchRadS);
       pid.rateAchP = static_cast<float>(omega(0));
       pid.rateAchQ = static_cast<float>(omega(1));
       pid.ffP = static_cast<float>(rollCommand);
@@ -1598,7 +1770,8 @@ void T_TX_InterfaceAUTOC::getInputData(TSimInputs *inputs)
   // convert cached values to crrcsim scales and return every frame
   inputs->elevator = -pitchCommand / 2.0;         // invert from -1:1 to -0.5:0.5 (crrcsim convention)
   inputs->aileron = rollCommand / 2.0;            // from -1:1 to -0.5:0.5
-  inputs->throttle = throttleCommand / 2.0 + 0.5; // from -1:1 to 0:1
+  // 045 F-08: INAV throttle curve (min_check=1100 / motorstop_on_low=ON / idle=5%)
+  inputs->throttle = static_cast<float>(autoc::control::inavThrottleCurve(throttleCommand));
 
 #ifdef DETAILED_LOGGING
   {
@@ -1610,4 +1783,120 @@ void T_TX_InterfaceAUTOC::getInputData(TSimInputs *inputs)
            simTimeMsec, shouldEval ? "Y" : "N", gPendingCommand.valid ? "Y" : "N");
   }
 #endif
+}
+
+// 043 t6 (T111/T112a) -- see the header. Identical scaling to getInputData() above.
+void T_TX_InterfaceAUTOC::applyPendingSubstep(double subStepTimeMsec, TSimInputs *inputs)
+{
+  if (!gPendingCommand.valid) return;
+  if (subStepTimeMsec + 1e-6 < static_cast<double>(gPendingCommand.readyTimeMsec)) return;
+  pitchCommand    = gPendingCommand.pitch;
+  rollCommand     = gPendingCommand.roll;
+  throttleCommand = gPendingCommand.throttle;
+  gPendingCommand.valid = false;
+  if (inputs) {
+    inputs->elevator = -pitchCommand / 2.0;
+    inputs->aileron  = rollCommand / 2.0;
+    inputs->throttle = static_cast<float>(autoc::control::inavThrottleCurve(throttleCommand));
+  }
+}
+
+extern "C" void autoc_apply_pending_substep(double subStepTimeMsec, TSimInputs *inputs)
+{
+  if (gAutocInterface) gAutocInterface->applyPendingSubstep(subStepTimeMsec, inputs);
+}
+
+// 045 perf #8 -- cache EOM01* and Cntrl_InavFwRate* pointers keyed on FDMBase*
+// so hot-path ticks and 5 ms sensor substeps avoid dynamic_cast and vector scans.
+void T_TX_InterfaceAUTOC::refreshFdmCache() const
+{
+  FDMBase* fdm = Global::aircraft ? Global::aircraft->getFDM() : nullptr;
+  if (fdm == cachedFdm_) return;
+  cachedFdm_ = fdm;
+  cachedEom01_ = dynamic_cast<EOM01*>(fdm);
+  cachedRateCtrl_ = nullptr;
+  if (fdm) {
+    if (const auto* ctrls = fdm->getControllers()) {
+      for (const Controller* c : *ctrls) {
+        if (const auto* r = dynamic_cast<const Cntrl_InavFwRate*>(c)) {
+          cachedRateCtrl_ = r;
+          break;
+        }
+      }
+    }
+  }
+  // 045 Phase 0d (Constitution VII) — fail-loud if hb1_streamer.xml's rcExpo
+  // disagrees with WorkerInit.inavRcExpo (post-expo control_effort scorer).
+  if (cachedRateCtrl_) {
+    const double rollExpo  = cachedRateCtrl_->rollRcExpo();
+    const double pitchExpo = cachedRateCtrl_->pitchRcExpo();
+    if (std::abs(rollExpo  - init_.inavRcExpo) > 1e-6 ||
+        std::abs(pitchExpo - init_.inavRcExpo) > 1e-6) {
+      std::cerr << "[AUTOC] FATAL: Cntrl_InavFwRate XML rcExpo (roll=" << rollExpo
+                << ", pitch=" << pitchExpo << ") disagrees with WorkerInit.inavRcExpo ("
+                << init_.inavRcExpo << ", InavRcExpo in .ini) by > 1e-6. "
+                << "Sim XML and post-expo control_effort scorer must agree (Constitution VII)."
+                << std::endl;
+      std::exit(1);
+    }
+  }
+}
+
+// 044 FR-008 + 045 F-03 + perf #5 + gyro bias -- the raw IMU the FC would
+// sample: FDM body rates and body specific force (unit-free g: FDM accel / FDM
+// gravity, both ft/s^2), transformed by the precomputed per-scenario FC IMU
+// imperfections (board misalignment 3x3 matrix, per-axis gyro/accel scale,
+// gyro bias, accel bias) BEFORE the 25 Hz / 15 Hz FC filters.
+// Uses EOM01's LocalToBody (= q_eb.inverse().toRotationMatrix()) directly to
+// avoid reconstructing + normalizing gp_quat every 5 ms substep.
+bool T_TX_InterfaceAUTOC::rawImuSample(gp_vec3& gyroRadS, gp_vec3& specificForceG) const
+{
+  refreshFdmCache();
+  EOM01* eom01 = cachedEom01_;
+  if (!eom01) return false;
+  const CRRCMath::Vector3 omega = eom01->getOmegaBody();
+  const double g = eom01->getGravity();
+  double sfX = 0.0, sfY = 0.0, sfZ = 0.0;
+  if (g > 0.0) {
+    const CRRCMath::Vector3 aLocal = eom01->getAccel();
+    const double axw = aLocal(0);
+    const double ayw = aLocal(1);
+    const double azw = aLocal(2) - g;
+    const CRRCMath::Matrix33& L = eom01->getLocalToBody();
+    const double invG = 1.0 / g;
+    sfX = (L(0, 0) * axw + L(0, 1) * ayw + L(0, 2) * azw) * invG;
+    sfY = (L(1, 0) * axw + L(1, 1) * ayw + L(1, 2) * azw) * invG;
+    sfZ = (L(2, 0) * axw + L(2, 1) * ayw + L(2, 2) * azw) * invG;
+  }
+
+  double gx = 0.0, gy = 0.0, gz = 0.0;
+  Global::cachedImu.applyGyro(omega(0), omega(1), omega(2), gx, gy, gz);
+  double ax = 0.0, ay = 0.0, az = 0.0;
+  Global::cachedImu.applyAccel(sfX, sfY, sfZ, ax, ay, az);
+  gyroRadS = gp_vec3(static_cast<gp_scalar>(gx),
+                     static_cast<gp_scalar>(gy),
+                     static_cast<gp_scalar>(gz));
+  specificForceG = gp_vec3(static_cast<gp_scalar>(ax),
+                           static_cast<gp_scalar>(ay),
+                           static_cast<gp_scalar>(az));
+  return true;
+}
+
+void T_TX_InterfaceAUTOC::sensorSubstep(double dtSec)
+{
+  if (!fcSensors_) {
+    fcSensors_.emplace(dtSec);
+    fcSensorsDtSec_ = dtSec;
+  } else if (dtSec != fcSensorsDtSec_) {
+    std::cerr << "FATAL: FDM sub-step dt changed (" << fcSensorsDtSec_ << " -> " << dtSec
+              << " s); the FC sensor filters are configured for one dt" << std::endl;
+    exit(1);
+  }
+  gp_vec3 gyro, sf;
+  if (rawImuSample(gyro, sf)) fcSensors_->step(gyro, sf);
+}
+
+extern "C" void autoc_sensor_substep(double dtSec)
+{
+  if (gAutocInterface) gAutocInterface->sensorSubstep(dtSec);
 }

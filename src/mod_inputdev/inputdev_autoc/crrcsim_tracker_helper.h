@@ -53,7 +53,9 @@ public:
                       const ScenarioMetadata& meta,
                       const WorkerInit& init,
                       AircraftState& chaseState,
-                      NNControllerBackend& nn);
+                      const gp_quat& chaseTrueOrientation,
+                      NNControllerBackend& nn,
+                      bool liteMode = false);
 
     // Per-NN-tick body. chaseState is post-FDM-step (caller has just
     // updated it from FDM). Returns:
@@ -73,6 +75,7 @@ public:
     //   - last_camera_view_ + last_target_sample_ populated for M2 dmp
     //   - chaseState.pitchCommand/rollCommand/throttleCommand updated by NN
     CrashReason tick(AircraftState& chaseState,
+                     const gp_quat& chaseTrueOrientation,
                      NNControllerBackend& nn,
                      const WorkerInit& init,
                      gp_scalar pCrashThisGen);
@@ -122,6 +125,7 @@ private:
     // last_target_sample_ for M2 dmp output.
     void projectAndShiftHistory(const SourceTickSample& target,
                                 const AircraftState& chaseState,
+                                const gp_quat& chaseTrueOrientation,
                                 const WorkerInit& init);
 
     size_t cursor_ = 0;
@@ -148,9 +152,11 @@ private:
     autoc::eval::PerceptionCarryState perception_carry_{};
 
     // 040 US6 — this scenario's camera draw, captured in initScenario from
-    // ScenarioMetadata and baked into rule_cfg every tick. Default = the
-    // NOMINAL camera, so a variation-off run is bit-identical to pre-US6.
+    // ScenarioMetadata and baked ONCE into rule_cfg_ per scenario (046-t2 perf:
+    // avoids rebuilding 3 quaternions + copying 10 config structs every tick).
     autoc::eval::CameraDeltas camera_variation_{};
+    autoc::eval::TickRuleConfig rule_cfg_{};
+    bool lite_mode_ = false;
     autoc::eval::CrashHull crash_hull_{};
     uint32_t prng_state_ = 0;
     int hull_fired_count_ = 0;

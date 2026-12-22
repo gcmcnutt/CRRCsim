@@ -69,7 +69,11 @@ void idle(TSimInputs* inputs, int nDeltaTicks)
   // In headless mode (video.enabled=0), use deterministic physics stepping
   // without frame timing correction. The dDeltaT accumulator causes
   // non-determinism because it persists across resets.
-  bool headlessMode = (cfgfile->getInt("video.enabled", 1) == 0);
+  // 045 perf #6: hoist video.enabled lookup out of the per-frame hot loop.
+  static int cachedHeadless = -1;
+  if (cachedHeadless < 0)
+    cachedHeadless = (cfgfile->getInt("video.enabled", 1) == 0) ? 1 : 0;
+  const bool headlessMode = (cachedHeadless != 0);
 
   if (headlessMode)
   {
@@ -102,7 +106,10 @@ void idle(TSimInputs* inputs, int nDeltaTicks)
   update_thermals(Global::dt * multiloop);
 
   Global::aircraft->getFDMInterface()->update(inputs, Global::dt, multiloop);
-  Global::aircraft->getModel()->update(Global::aircraft->getFDM());
+  // 045 perf #7: CRRCAirplaneV2::update only calls Video::set_position (which
+  // forces lazy EOM01 Euler angles). Skip both visualization updates when headless.
+  if (!headlessMode)
+    Global::aircraft->getModel()->update(Global::aircraft->getFDM());
   
   double X_cg_rwy =    Global::aircraft->getPos()(0);
   double Y_cg_rwy =    Global::aircraft->getPos()(1);
@@ -115,7 +122,7 @@ void idle(TSimInputs* inputs, int nDeltaTicks)
   Global::robots->Update(Global::dt, multiloop);  
   
   // the camera is still on test_mode
-  if (!Global::testmode)
+  if (!headlessMode && !Global::testmode)
     Video::UpdateCamera(Global::dt * multiloop);
   
   Global::TXInterface->update(Global::dt * multiloop);

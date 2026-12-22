@@ -28,6 +28,7 @@
  *  Initialization of the global variables.
  */
  
+#include <limits>
 #include "global.h"
 #include <stdlib.h>
 
@@ -60,6 +61,10 @@ double            Global::entryRollOffset = 0.0;
 double            Global::entryPitchOffset = 0.0;
 double            Global::entrySpeedFactor = 1.0;
 double            Global::windDirectionOffset = 0.0;
+double            Global::gustLengthScale = 1.0;       // 043 t4
+double            Global::thermalStrengthScale = 1.0;  // 043 t4
+int               Global::thermalCountMaxTarget = 0;   // 043 t4
+double            Global::thermalCountRamp = 1.0;      // 043 t4
 
 // Entry position offsets (defaults = no offset)
 double            Global::entryNorthOffset = 0.0;
@@ -82,3 +87,49 @@ double            Global::servoSlew = 24.0;   // /s (autoc [-1,1] command units,
 double            Global::thrustTau = 0.150;  // s
 bool              Global::servoModelEnabled = false;  // 037 servo v2 switch (WorkerInit)
 double            Global::servoPwmPhase = 0.0;        // s, per-scenario PWM latch phase
+
+// 043 US5 -- pitch damping + IMU imperfection carriers. Defaults = nominal so a
+// no-craft / sigma=0 run is a bit-identical no-op.
+double            Global::craftCmQ = std::numeric_limits<double>::quiet_NaN(); // 043 t6: UNSET until inputdev_autoc sets it per scenario; the FDM then keeps the model xml's Cm_q (was a hard-coded -4.2 that silently overrode the xml in every non-autoc run, e.g. the step test)
+double            Global::craftClP = std::numeric_limits<double>::quiet_NaN(); // 044 FR-006: UNSET until inputdev_autoc sets it per scenario; the FDM then keeps the model xml's Cl_p/Cl_da pair
+double            Global::craftImuMisalignRoll = 0.0;
+double            Global::craftImuMisalignPitch = 0.0;
+double            Global::craftImuMisalignYaw = 0.0;
+double            Global::craftGyroScaleX = 1.0;
+double            Global::craftGyroScaleY = 1.0;
+double            Global::craftGyroScaleZ = 1.0;
+double            Global::craftAccelScaleX = 1.0;
+double            Global::craftAccelScaleY = 1.0;
+double            Global::craftAccelScaleZ = 1.0;
+double            Global::craftAccelBiasX = 0.0;
+double            Global::craftAccelBiasY = 0.0;
+double            Global::craftAccelBiasZ = 0.0;
+
+// 045 simNoise parity upgrade — gyro bias (rad/s) & compass yaw offset (rad).
+double            Global::craftGyroBiasRadSX = 0.0;
+double            Global::craftGyroBiasRadSY = 0.0;
+double            Global::craftGyroBiasRadSZ = 0.0;
+double            Global::craftCompassYawRad = 0.0;
+
+autoc::control::CachedImuTransform Global::cachedImu{};
+
+void Global::rebuildCachedImu()
+{
+  autoc::control::ImuImperfections imp;
+  imp.misalignRollDeg  = craftImuMisalignRoll;
+  imp.misalignPitchDeg = craftImuMisalignPitch;
+  imp.misalignYawDeg   = craftImuMisalignYaw;
+  imp.gyroScaleX       = craftGyroScaleX;
+  imp.gyroScaleY       = craftGyroScaleY;
+  imp.gyroScaleZ       = craftGyroScaleZ;
+  imp.gyroBiasRadS[0]  = craftGyroBiasRadSX;
+  imp.gyroBiasRadS[1]  = craftGyroBiasRadSY;
+  imp.gyroBiasRadS[2]  = craftGyroBiasRadSZ;
+  imp.accelScaleX      = craftAccelScaleX;
+  imp.accelScaleY      = craftAccelScaleY;
+  imp.accelScaleZ      = craftAccelScaleZ;
+  imp.accelBiasX       = craftAccelBiasX;
+  imp.accelBiasY       = craftAccelBiasY;
+  imp.accelBiasZ       = craftAccelBiasZ;
+  cachedImu.build(imp, craftCompassYawRad);
+}

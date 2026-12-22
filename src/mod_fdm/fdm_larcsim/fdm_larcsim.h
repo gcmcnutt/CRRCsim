@@ -70,6 +70,11 @@
  * @author Bruce Jackson
  * @author Jens Wilhelm Wulf
  */
+// 043 US2 — model-local controllers (see the `controllers` member below).
+// Forward-declared so this header does not pull in mod_cntrl; the .cpp
+// includes controller.h.
+class Controller;
+
 class CRRC_AirplaneSim_Larcsim : public EOM01
 {
    friend class ModFDMInterface;
@@ -115,6 +120,11 @@ class CRRC_AirplaneSim_Larcsim : public EOM01
     */
    virtual int ReloadParams(SimpleXMLTransfer* xml, 
                             SimpleXMLTransfer* cfg);
+
+   /**
+    * Model-local controllers loaded from this airplane's <config><controllers>.
+    */
+   const std::vector<Controller*>* getControllers() const override { return &controllers; }
   private:
 
    void LoadFromXML(SimpleXMLTransfer* xml, int nVerbosity);
@@ -179,6 +189,7 @@ class CRRC_AirplaneSim_Larcsim : public EOM01
    SCALAR  CY_r;     //  side-force  / yaw-rate
    SCALAR  Cl_r;     //  roll-moment / yaw-rate
    SCALAR  Cn_r;     //  yaw-moment  / yaw-rate  (yaw damping)
+   SCALAR  Cn_r2;    //  047 FR-002: quadratic yaw damping (Cn_r2 * Rhat * |Rhat|, default 0.0)
    
    SCALAR  CL_de;    //  lift-force   / elevator
    SCALAR  Cm_de;    //  pitch-moment / elevator
@@ -202,10 +213,12 @@ class CRRC_AirplaneSim_Larcsim : public EOM01
    // re-init without craft variations falls back exactly to the nominal.
    SCALAR nominal_Cm_0;
    SCALAR nominal_Cm_de;
+   SCALAR nominal_Cm_q;    // 043 t6: xml Cm_q, used when Global::craftCmQ is unset (non-autoc runs)
    SCALAR nominal_CL_de;
    SCALAR nominal_CD_prof;
    SCALAR nominal_CG_arm;
    SCALAR nominal_Cl_da;
+   SCALAR nominal_Cl_p;    // 044 FR-006: xml Cl_p, the reference for craftClP's Cl_da scaling
 
    // 037 actuator dynamics (operator decision: in-FDM, substep dt).
    // Persistent per-substep actuator-filter state, RESET at initAirplaneState
@@ -220,7 +233,11 @@ class CRRC_AirplaneSim_Larcsim : public EOM01
    SCALAR servoLatchedAileron;   ///< aileron command latched at the last PWM frame
    SCALAR servoLatchedElevator;  ///< elevator command latched at the last PWM frame
    SCALAR servoPwmTimerSec;      ///< accumulates substep dt; latch fires at >= 20 ms
-   SCALAR thrustStateScale;      ///< lagged thrust scale (1.0 = full commanded)
+   SCALAR thrustThrottleState;   ///< 045 F-08: first-order lagged throttle command [0, 1] (tau = Global::thrustTau)
+   // 045 perf #5: cache 1 - exp(-dt / tau) across constant-dt/tau substeps (bitwise identical).
+   double thrustLagCachedDt_ = -1.0;
+   double thrustLagCachedTau_ = -1.0;
+   double thrustLagCachedAlpha_ = 1.0;
 
    SCALAR span_eff;  // span efficiency: Effective span  0.95 for most planes, 0.85 flying wing
    SCALAR CL_CD0;    // CL at minimum profile CD: 0.30 for 7037, 0.15 MH32, 0.0 RG15, AGxx, power
@@ -285,6 +302,21 @@ class CRRC_AirplaneSim_Larcsim : public EOM01
     * Propulsion system: batteries, shafts, engines, propellers.
     */
    Power::Power* power;
+
+   /**
+    * 043 US2 — MODEL-LOCAL controllers, loaded from this airplane's own
+    * <config><controllers> node (the fdm_mcopter01 pattern), NOT from the
+    * global config. The INAV fixed-wing ACRO rate loop lives here: the FC tune
+    * belongs to the airframe it was tuned for, so loading a different model
+    * cannot silently inherit this one's gains, and a per-scenario gain
+    * variation stays reachable (the list is per-FDM-instance).
+    *
+    * Owned: deleted in the destructor, rebuilt on every LoadFromXML (so
+    * ReloadParams does not duplicate), Reset() at each scenario init for
+    * determinism, and run per substep in update() AFTER the global
+    * env->ControllerCallback and BEFORE the 037 servo model.
+    */
+   std::vector<Controller*> controllers;
    
    /**
     * Velocity in trimmed flight; dead air [ft/s].

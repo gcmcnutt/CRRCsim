@@ -24,7 +24,16 @@ Extra drag and slightly softer pitch authority to match the mushy feel seen in r
   </changelog>
   <aero version="1" units="1">
     <!-- Reference speed lowered to match ~10-11 m/s cruise with streamer -->
-    <ref chord="0.178" span="0.762" area="0.136" speed="11.0" />
+    <!-- 047 multi-flight cruise/drag/thrust + Cn_r2 calibration (2026-12-16):
+         Centered on Article 1 Flights 1, 2, and 4 (idle glide ~12.6 m/s @ vz=-3.25,
+         mid cruise 0.55 thr ~15.2 m/s, fast cruise 0.75 thr ~18.4 m/s, level full
+         throttle ~21.7 m/s; CraftDragSigma=0.15 spans Flight 2 heavy streamer to
+         Flight 4 light drag). Uexp_CD=+0.5 models turbulent streamer flutter drag
+         scaling (and fast-paths via sqrt() in fdm_larcsim.cpp). Cm_de nudged
+         -0.68 -> -0.63 to preserve Flight 2+3 closed-loop pitch Bode at higher qbar
+         (|H(1.7 Hz)|=1.53, |H(2.7 Hz)|=1.77, Roll 1.7 Hz=1.29). Cn_r2=-0.5 bounds
+         deep-stall flat spins (<500 deg/s vs >2,100 deg/s) with <1% normal-turn delta. -->
+    <ref chord="0.178" span="0.762" area="0.136" speed="15.5" />
     <!-- 023: CG_arm 0.25→0.28, real craft is more neutral pitch trim.
          At 0.25 the sim nose-dives on throttle cut instead of mushing level. -->
     <misc Alpha_0="0" eta_loc="0.25" CG_arm="0.28" span_eff="0.82" />
@@ -46,7 +55,14 @@ Extra drag and slightly softer pitch authority to match the mushy feel seen in r
          The pitch trim gap is NOT a simple Cm_0 offset — likely involves
          alpha regime, launch dynamics, or CG_arm interaction.
          Reverted to original +0.015.  Keep drag/thrust changes only. -->
-    <m Cm_0="0.015" Cm_a="-0.55" Cm_q="-4.2" Cm_de="-0.36" />
+    <!-- 046 Flight 2 plant sync (2026-12-08): stiff fresh-band airframe
+         (3.22 Hz pitch short-period) + confirmed fw_ff_pitch = 50. -->
+    <!-- 046 Flight-2 + Flight-3 Bode fit (2026-12-12, streamer-on Article 1,
+         fw_ff_pitch=50 / kFF=1.613): real measured H(1.2-2.2Hz)=1.31-1.40 (-61..-69°),
+         H(2.2-3.2Hz)=1.70-1.90, H_aero=519-525 deg/s/de. Previous T016 values
+         (Cm_a=-0.85, Cm_de=-0.52) dropped sim H(1.2-2.2Hz) to 0.81 (-35°), causing
+         046-air to learn +0.84*gyrQ positive feedback and PIO at 1.90 Hz in flight. -->
+    <m Cm_0="0.015" Cm_a="-0.60" Cm_q="-1.0" Cm_de="-0.63" />
     <!-- Lift/stall tuning (019 step 2):
          CL_max=1.2 + CL_drop=0.1 + CD_stall=0 meant the wing barely stalls.
          Full pitch just mushes through — NN exploits this for survivable looping.
@@ -86,7 +102,7 @@ Extra drag and slightly softer pitch authority to match the mushy feel seen in r
          F=6.5 stays — thrust OK (full power sim 15 vs flight 17, close enough). -->
     <!-- 023 flight-data comparison: sim cruise at 81% throttle, real at 60%.
          CD_prof 0.18→0.15 (17% less drag) + thrust F 6.5→7.5 (15% more) to close gap. -->
-    <drag CD_prof="0.15" Uexp_CD="-0.5" CD_stall="0.10" CD_CLsq="0.04" CD_AIsq="0.05"
+    <drag CD_prof="0.095" Uexp_CD="0.5" CD_stall="0.10" CD_CLsq="0.04" CD_AIsq="0.05"
        CD_ELsq="0.05" />
     <Y CY_b="-0.12" CY_p="-0.05" CY_r="0.08" CY_dr="0" CY_da="0.03" />
     <!-- Roll: 020 pass 2. BIG1(0.10/-0.55)=0.41× flt, BIG2(0.14/-0.39)=2.15× flt. Split: target ~1× -->
@@ -107,7 +123,7 @@ Extra drag and slightly softer pitch authority to match the mushy feel seen in r
          -0.05: close to original.  Motor mount height + vertical fin give
          real effective dihedral despite flat wing planform.  The fin behind
          the motor acts like a low dihedral equivalent. -->
-    <l Cl_b="-0.05" Cl_p="-0.47" Cl_r="0.05" Cl_dr="0" Cl_da="0.22" />
+    <l Cl_b="-0.0144" Cl_p="-0.135" Cl_r="0.0144" Cl_dr="0" Cl_da="0.0633" />
     <!-- 023: Cn_b 0.03→0.07, Cn_r -0.015→-0.04.  Real HB1 has vertical fin
          behind motor — significantly more yaw stability than a pure flying wing.
          Comparable to sailplanes with fin (F3F=0.038, Pilatus=0.044). -->
@@ -123,8 +139,8 @@ Extra drag and slightly softer pitch authority to match the mushy feel seen in r
          Revised: Cn_da=-0.010 (original), Cn_p=-0.008 (slight increase
          from -0.005), Cl_b=-0.03 (moderate dihedral correction).
          Target yaw/roll ratio ~0.08-0.12. -->
-    <n Cn_b="0.07" Cn_p="-0.008" Cn_r="-0.04" Cn_dr="0"
-       Cn_da="-0.010" />
+    <n Cn_b="0.043" Cn_p="-0.0049" Cn_r="-0.0246" Cn_r2="-0.5" Cn_dr="0"
+       Cn_da="-0.0062" />
   </aero>
   <config version="1">
     <descr_long>
@@ -134,8 +150,8 @@ Extra drag and slightly softer pitch authority to match the mushy feel seen in r
       <en>Streamer tuned</en>
     </descr_short>
     <!-- Slightly heavier to include streamer hardware -->
-    <mass_inertia version="1" units="1" Mass="0.515" I_xx="0.024"
-       I_yy="0.0013" I_zz="0.026" I_xz="0" />
+    <mass_inertia version="1" units="1" Mass="0.510" I_xx="0.0069"
+       I_yy="0.0094" I_zz="0.016" I_xz="0" />
     <sound version="1">
       <sample filename="electric.wav" type="1" pitchfactor="0.007" maxvolume="1" />
     </sound>
@@ -144,18 +160,62 @@ Extra drag and slightly softer pitch authority to match the mushy feel seen in r
            Steady flight analysis: flight cruises 14m/s at 20-40% power.
            Idle glide should be ~10m/s not 16m/s — need more drag. -->
       <!-- 023: F 6.5→7.5 to match real cruise throttle (~60% vs sim 81%) -->
-      <automagic F="7.5" V="11.1">
+      <automagic F="3.2" V="15.5">
         <battery throttle_min="0">
           <automagic T="420" />
           <shaft J="0" brake="0">
             <propeller D="0.127" H="0.114" J="0" n_fold="5" />
             <engine>
-              <automagic omega_p="2827" eta_opt="0.78" eta="0.7" />
+              <automagic omega_p="2827" eta_opt="0.78" eta="0.35" />
             </engine>
           </shaft>
         </battery>
       </automagic>
     </power>
+    <!-- 043 US2 — INAV fixed-wing ACRO rate controller, the inner loop this
+         airframe actually flies behind. MODEL-LOCAL (the fdm_mcopter01 pattern):
+         fdm_larcsim loads this node from its own <config>, so the FC tune lives
+         with the airframe it was tuned for, loading a different model cannot
+         silently inherit hb1's gains, and per-scenario gain variation stays
+         reachable. Constants change WITHOUT a rebuild (FR-014); values are the
+         flying config per specs/043-acro-dual-loop/contracts/inav-fw-rate-loop.md
+         (derived from xiao/inav-hb1.cfg).
+         ⛔ RATE control only — no attitude/self-levelling term (FR-019a).
+         ⚠️ Roll and pitch run different Gaussian P/D attenuation widths
+         scaling with maxRate: sigma is 61.15 deg/s on roll (360 deg/s) vs
+         40.77 deg/s on pitch (240 deg/s). -->
+    <!-- ⭐ commandScale = the 043 A/B knob (action space, FR-016 — ours, not an
+         INAV parameter). Full NN/stick command maps to commandScale x maxRate.
+           1.00 = full cmd -> 360/240 deg/s  (aP ~ 0 at full stick)
+           0.25 = full cmd ->  90/ 60 deg/s  (aP >= 0.34, loop stays closed)
+         Measured against the 041-t7 ACRO flight: aP = exp(-17.33 f^2) depends
+         ONLY on the commanded fraction f of maxRate, so lowering `rates` cannot
+         fix it. Human pilot flew f ~ 0.05-0.11; the gen-63 policy pegged at
+         f ~ 0.9 and ran the loop as pure feed-forward. See outcome.md. -->
+    <controllers>
+      <InavFwRate>
+        <!-- 045 T117: INAV control_profile 1 native rc_expo = 65 (manual_rc_expo = 0
+             untouched). At |cmd|=0.50, y=0.25625 (92.25 deg/s roll / 61.5 deg/s pitch),
+             raising P/D Gaussian attenuation aP from 0.013 to 0.320 (~25x stronger
+             damping) while preserving full 360/240 deg/s authority at |cmd|=1.0. -->
+        <roll  commandScale="1.0" rcExpo="65"
+               kP="0.484" kI="0.750" kD="0.003675" kFF="1.613" maxRate="360"
+               gyroLpfHz="25" dtermLpfHz="10" itermLockRateThresholdPct="40"
+               engageThresholdPct="10" lockTimeMaxMs="500" itermLimitPct="33"
+               pidSumLimit="500" />
+        <!-- ARM C (adopted in sim & flight hardware): maxRate = 240 deg/s,
+             matching xiao/inav-hb1.cfg (pitch_rate = 24 -> 240 deg/s,
+             sigma = 40.77 deg/s). Full stick reaches 100% elevator while
+             keeping useful pitch rates (~58-61.5 deg/s) inside the damped
+             region. Roll matches inav-hb1.cfg roll_rate = 36 (360 deg/s,
+             sigma = 61.15 deg/s). -->
+        <pitch commandScale="1.0" rcExpo="65"
+               kP="0.484" kI="1.250" kD="0.002625" kFF="1.613" maxRate="240"
+               gyroLpfHz="25" dtermLpfHz="10" itermLockRateThresholdPct="40"
+               engageThresholdPct="10" lockTimeMaxMs="500" itermLimitPct="33"
+               pidSumLimit="500" />
+      </InavFwRate>
+    </controllers>
   </config>
   <graphics version="1" model="zagi-xs.ac">
     <descr_long>
